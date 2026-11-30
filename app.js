@@ -118,6 +118,17 @@ let profile = null; // {user_id, role, display_name, login_id}
 let person = null;  // the people row whose employee number matches this login
 const isSup = () => profile && (profile.role === 'supervisor' || profile.role === 'admin');
 const isAdmin = () => profile && profile.role === 'admin';
+// Supervisors only see their own departments in the office screens (set on Admin > Logins).
+// Floor (tablet) screens are not limited, so a supervisor can still do any check on the floor.
+const isScoped = () => profile && profile.role === 'supervisor' && !isFloorRoute();
+const scopeDepts = () => (profile && profile.departments) || [];
+let maintCl = new Set(); // maintenance-group checklist ids (for supervisors who see all maintenance checks)
+const canSee = (assetId, checklistId) => {
+  if (!isScoped()) return true;
+  const a = core && core.assetById[assetId];
+  if (!a) return false;
+  return a.scope === 'maint' ? !!checklistId && maintCl.has(checklistId) : true;
+};
 
 async function loadProfile() {
   profile = null;
@@ -195,6 +206,20 @@ async function loadCore() {
   status.forEach((s) => { if (assetById[s.asset_id]) assetById[s.asset_id].checks.push(s); });
   assets.forEach((a) => a.checks.sort((x, y) => FREQ_ORDER.indexOf(x.frequency) - FREQ_ORDER.indexOf(y.frequency)));
   core = { depts: depts.map((d) => d.name), assets, assetById, status };
+  if (isScoped()) {
+    const mine = new Set(scopeDepts());
+    maintCl = new Set();
+    if (profile.maintenance_all) (await q(sb.from('checklists').select('id').eq('assigned_group', 'maintenance'))).forEach((c) => maintCl.add(c.id));
+    const keep = [];
+    assets.forEach((a) => {
+      if (mine.has(a.department) || a.shared.some((d) => mine.has(d))) { a.scope = 'own'; keep.push(a); return; }
+      const mc = a.checks.filter((c) => maintCl.has(c.checklist_id));
+      if (mc.length) { a.scope = 'maint'; a.checks = mc; keep.push(a); } else delete assetById[a.id];
+    });
+    core.assets = keep;
+    core.status = status.filter((s) => assetById[s.asset_id] && (assetById[s.asset_id].scope === 'own' || maintCl.has(s.checklist_id)));
+    core.depts = core.depts.filter((d) => mine.has(d));
+  }
   return core;
 }
 const activeAssets = () => core.assets.filter((a) => a.status !== 'retired');
@@ -234,7 +259,7 @@ async function render() {
   for (const r of routes) {
     const m = path.match(r.re);
     if (!m) continue;
-    if (r.opts.sup && !isSup()) { app.innerHTML = officeShell('', '<div class="err">Only supervisors can open this page.</div>'); return; }
+    if (r.opts.admin && !isAdmin()) { app.innerHTML = officeShell('', '<div class="err">Only admins can open this page.</div>'); return; }
     window.scrollTo(0, 0);
     try { await r.fn(...m.slice(1).map((x) => (x == null ? x : decodeURIComponent(x)))); }
     catch (e) { console.error(e); app.innerHTML = (isFloorRoute(path) ? floorShell('', '') : officeShell('', '')).replace('<!--BODY-->', `<div class="err">Something went wrong: ${esc(errMsg(e))}</div><a class="btn" href="#/">Start over</a>`); }
@@ -250,10 +275,10 @@ function officeShell(active, body, badge) {
     ['/dash', 'Dashboard'], ['/machines', 'Machines'], ['/departments', 'Departments'],
     ['/exceptions', 'Exceptions'], ['/map', 'Shop floor map'], ['/floor', 'Tablet check-in'],
   ];
-  if (isSup()) nav.push(['/reports', 'Reports']);
-  if (isSup()) nav.push(['/manual-pages', 'Manual pages']);
-  if (isSup()) nav.push(['/outside', 'Outside inspections']);
-  if (isSup()) nav.push(['/admin', 'Admin']);
+  if (isAdmin()) nav.push(['/reports', 'Reports']);
+  if (isAdmin()) nav.push(['/manual-pages', 'Manual pages']);
+  if (isAdmin()) nav.push(['/outside', 'Outside inspections']);
+  if (isAdmin()) nav.push(['/admin', 'Admin']);
   return `<div class="office">
   <nav class="side" aria-label="Main">
     <div class="brand"><a href="#/dash" class="homelogo" aria-label="Fuse Fabrication &amp; Machine – home"><img src="logo-fuse.png" alt="Fuse Fabrication &amp; Machine"></a><span>Asset Maintenance</span></div>
@@ -287,6 +312,11 @@ document.addEventListener('click', async (e) => {
 });
 async function exceptionBadge() {
   try {
+    if (isScoped()) {
+      if (!core) await loadCore();
+      const rows = await q(sb.from('v_exceptions').select('asset_id,checklist_id').eq('review_status', 'needs_review'));
+      return rows.filter((x) => canSee(x.asset_id, x.checklist_id)).length || '';
+    }
     const { count } = await sb.from('v_exceptions').select('exception_key', { count: 'exact', head: true }).eq('review_status', 'needs_review');
     return count || '';
   } catch (e) { return ''; }
@@ -321,14 +351,25 @@ function renderLogin(notice) {
 route('/dash', async () => {
   app.innerHTML = officeShell('/dash', '<div class="loading">Loading…</div>');
   await loadCore();
-  const [exc, insp, skips, probs, logs, outPlans] = await Promise.all([
+  const lim = isScoped() ? 200 : 1;
+  let [exc, insp, skips, probs, logs, outPlans] = await Promise.all([
     q(sb.from('v_exceptions').select('*').eq('review_status', 'needs_review').order('occurred_at', { ascending: false })),
-    q(sb.from('inspections').select('id,asset_id,performed_by,performed_at,result,frequency').order('performed_at', { ascending: false }).limit(10)),
-    q(sb.from('skips').select('id,asset_id,reported_by,created_at,reason,frequency').order('created_at', { ascending: false }).limit(6)),
-    q(sb.from('problems').select('id,asset_id,reported_by,created_at,new_status,description').order('created_at', { ascending: false }).limit(6)),
-    q(sb.from('maintenance_logs').select('id,asset_id,done_by,created_at,kind,title').order('created_at', { ascending: false }).limit(6)),
+    q(sb.from('inspections').select('id,asset_id,checklist_id,performed_by,performed_at,result,frequency').order('performed_at', { ascending: false }).limit(10 * lim)),
+    q(sb.from('skips').select('id,asset_id,checklist_id,reported_by,created_at,reason,frequency').order('created_at', { ascending: false }).limit(6 * lim)),
+    q(sb.from('problems').select('id,asset_id,reported_by,created_at,new_status,description').order('created_at', { ascending: false }).limit(6 * lim)),
+    q(sb.from('maintenance_logs').select('id,asset_id,done_by,created_at,kind,title').order('created_at', { ascending: false }).limit(6 * lim)),
     q(sb.from('outside_service_plans').select('id,asset_id,service,next_due').eq('active', true)),
   ]);
+  if (isScoped()) {
+    // Problems and logs aren't tied to a checklist; maintenance-only machines show them too.
+    const seeAsset = (id) => !!core.assetById[id];
+    exc = exc.filter((x) => canSee(x.asset_id, x.checklist_id));
+    insp = insp.filter((x) => canSee(x.asset_id, x.checklist_id)).slice(0, 10);
+    skips = skips.filter((x) => canSee(x.asset_id, x.checklist_id)).slice(0, 6);
+    probs = probs.filter((x) => seeAsset(x.asset_id)).slice(0, 6);
+    logs = logs.filter((x) => seeAsset(x.asset_id)).slice(0, 6);
+    outPlans = outPlans.filter((x) => seeAsset(x.asset_id));
+  }
   const outLate = outPlans.filter((x) => outsideStatus(x.next_due).rank === 0);
   const outSoon = outPlans.filter((x) => outsideStatus(x.next_due).rank === 2);
   const outNoDate = outPlans.filter((x) => outsideStatus(x.next_due).rank === 1);
@@ -363,10 +404,25 @@ route('/dash', async () => {
       <td class="${ex ? 't-warn' : 'muted'}" style="font-weight:600">${ex || '—'}</td></tr>`;
   }).join('');
 
+  const scoped = isScoped();
+  const todo = scoped ? core.status.filter((s) => s.due_this_period && s.state === 'due')
+    .sort((x, y) => (x.due_by < y.due_by ? -1 : x.due_by > y.due_by ? 1 : FREQ_ORDER.indexOf(x.frequency) - FREQ_ORDER.indexOf(y.frequency))) : [];
+  const today = shopToday();
+  const todoHtml = !scoped ? '' : `<section class="card" aria-labelledby="tdh"><h2 id="tdh">Your to-do</h2>
+    ${!scopeDepts().length && !profile.maintenance_all ? '<p class="err">No departments are assigned to your login yet. Ask an admin to set them on Admin › Logins.</p>' : ''}
+    ${down.length ? `<p style="margin:0 0 10px"><b class="t-bad">${down.length} down:</b> ${down.map((a) => `<a href="#/machine/${encodeURIComponent(a.id)}">${esc(a.id)}</a>`).join(', ')}</p>` : ''}
+    ${exc.length ? `<p style="margin:0 0 10px"><b class="t-warn">${exc.length} exception${exc.length === 1 ? '' : 's'} to review</b> · <a href="#/exceptions">Review now</a></p>` : ''}
+    <h3 style="margin:12px 0 6px;font-size:15px">Checks still open this period (${todo.length})</h3>
+    ${todo.slice(0, 40).map((c) => `<a class="list-item" href="#/machine/${encodeURIComponent(c.asset_id)}" style="text-decoration:none;color:inherit">
+      ${chip(FREQ[c.frequency], c.due_by <= today ? 'c-acc' : 'c-grey')}<div style="flex:1"><b>${esc(c.asset_id)}</b> · ${esc(c.asset_name)}<div class="small muted">${esc(c.title)}</div></div>
+      <span class="small ${c.due_by <= today ? 't-warn' : 'muted'}" style="white-space:nowrap">${c.due_by <= today ? 'Due today' : 'Due by ' + fmtShort(c.due_by)}</span></a>`).join('') || '<p class="muted">Nothing open. All caught up.</p>'}
+    ${todo.length > 40 ? `<p class="small muted">+ ${todo.length - 40} more</p>` : ''}
+  </section>`;
   const body = `
-  <div class="head"><div><h1>Dashboard</h1><p class="muted" style="margin:4px 0 0">${fmtDate(shopToday())}</p></div>
+  <div class="head"><div><h1>${scoped ? 'My departments' : 'Dashboard'}</h1><p class="muted" style="margin:4px 0 0">${fmtDate(shopToday())}${scoped ? ' · ' + esc([...scopeDepts(), ...(profile.maintenance_all ? ['maintenance checks plant-wide'] : [])].join(', ') || 'none assigned') : ''}</p></div>
     <div class="row"><a class="btn" href="#/exceptions">Exceptions</a><a class="btn" href="#/floor">Tablet check-in</a><a class="btn primary" href="#/map">Shop floor map</a></div></div>
-  ${outLate.length || outSoon.length || outNoDate.length ? `<div class="notice"><b>Outside inspections:</b> ${[outLate.length ? `<span class="t-bad" style="font-weight:700">${outLate.length} overdue</span>` : '', outSoon.length ? `${outSoon.length} due within 60 days` : '', outNoDate.length ? `${outNoDate.length} with no due date set` : ''].filter(Boolean).join(' · ')}${isSup() ? ` · <a href="#/outside">Open</a>` : ''}</div>` : ''}
+  ${isAdmin() && (outLate.length || outSoon.length || outNoDate.length) ? `<div class="notice"><b>Outside inspections:</b> ${[outLate.length ? `<span class="t-bad" style="font-weight:700">${outLate.length} overdue</span>` : '', outSoon.length ? `${outSoon.length} due within 60 days` : '', outNoDate.length ? `${outNoDate.length} with no due date set` : ''].filter(Boolean).join(' · ')}${isAdmin() ? ` · <a href="#/outside">Open</a>` : ''}</div>` : ''}
+  ${todoHtml}
   <section class="grid g4" aria-label="Today at a glance">
     <div class="card tile"><span class="small muted">Machines down</span><span class="n t-bad">${down.length}</span><span class="small muted">${limited.length} more running limited</span></div>
     <div class="card tile"><span class="small muted">Daily checks left today</span><span class="n">${dailyLeft}</span><span class="small muted">of ${dailyDue.length} due today</span></div>
@@ -464,7 +520,7 @@ route('/outside', async () => {
       render();
     });
   });
-}, { sup: true });
+}, { admin: true });
 
 route('/outside/log', async () => {
   app.innerHTML = officeShell('/outside', '<div class="loading">Loading…</div>');
@@ -513,7 +569,7 @@ route('/outside/log', async () => {
       location.hash = '#/outside';
     });
   });
-}, { sup: true });
+}, { admin: true });
 
 route('/outside/plan/([0-9a-f-]{36})', async (pid) => {
   app.innerHTML = officeShell('/outside', '<div class="loading">Loading…</div>');
@@ -551,13 +607,13 @@ route('/outside/plan/([0-9a-f-]{36})', async (pid) => {
       render();
     });
   });
-}, { sup: true });
+}, { admin: true });
 
 // ---------------------------------------------------------------- departments
 route('/departments', async () => {
   app.innerHTML = officeShell('/departments', '<div class="loading">Loading…</div>');
   await loadCore();
-  const exc = await q(sb.from('v_exceptions').select('department,review_status').eq('review_status', 'needs_review'));
+  const exc = (await q(sb.from('v_exceptions').select('department,review_status,asset_id,checklist_id').eq('review_status', 'needs_review'))).filter((x) => canSee(x.asset_id, x.checklist_id));
   const cards = core.depts.map((d) => {
     const as = deptAssets(d);
     const own = as.filter((a) => a.department === d);
@@ -612,7 +668,7 @@ route('/machines', async () => {
       }).join('')}</tbody></table></div></section>`;
   }).join('');
   const body = `<div class="head"><div><h1>Machines</h1><p class="muted" style="margin:4px 0 0">${act.length} machines · ${counts.running} running · ${counts.limited} limited · ${counts.down} down · <span class="clipwrap" style="margin:0">${CLIP}</span> manual uploaded</p></div>
-    ${isSup() ? '<a class="btn primary" href="#/admin/asset/new">+ Add machine</a>' : ''}</div>
+    ${isAdmin() ? '<a class="btn primary" href="#/admin/asset/new">+ Add machine</a>' : ''}</div>
   <form id="mf" class="row">
     <label class="sr" for="mq">Search</label><input id="mq" name="q" type="search" placeholder="Search tag, name, model or serial" value="${esc(qs.get('q') || '')}" style="flex:1 1 260px;max-width:380px">
     <label class="sr" for="md">Department</label><select id="md" name="dept"><option value="">All departments</option>${core.depts.map((d) => `<option ${d === dept ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select>
@@ -634,8 +690,8 @@ route('/machine/([^/?]+)', async (id) => {
   app.innerHTML = officeShell('/machines', '<div class="loading">Loading…</div>');
   await loadCore();
   const a = core.assetById[id];
-  if (!a) { app.innerHTML = officeShell('/machines', `<div class="err">No machine with tag ${esc(id)}.</div>`); return; }
-  const [allCl, insp, skips, probs, chg, logs, corr, revs, mans] = await Promise.all([
+  if (!a) { app.innerHTML = officeShell('/machines', `<div class="err">${isScoped() ? `${esc(id)} isn't in your departments.` : `No machine with tag ${esc(id)}.`}</div>`); return; }
+  let [allCl, insp, skips, probs, chg, logs, corr, revs, mans] = await Promise.all([
     q(sb.from('checklists').select('*, checklist_items(count)').eq('asset_id', id).order('created_at')),
     q(sb.from('inspections').select('*').eq('asset_id', id).order('performed_at', { ascending: false }).limit(60)),
     q(sb.from('skips').select('*').eq('asset_id', id).order('created_at', { ascending: false }).limit(60)),
@@ -646,6 +702,11 @@ route('/machine/([^/?]+)', async (id) => {
     q(sb.from('checklist_revisions').select('checklist_id,revision,change_note,approved_by,effective_date,created_at').order('revision', { ascending: false })),
     Promise.all([q(sb.from('asset_manuals').select('*').eq('asset_id', id)), q(sb.from('asset_manual_links').select('manual:asset_manuals(*)').eq('asset_id', id))]).then(([own, lk]) => [...own, ...lk.map((x) => ({ ...x.manual, sharedFrom: x.manual.asset_id }))].sort((x, y) => (x.doc_type + x.title).localeCompare(y.doc_type + y.title))),
   ]);
+  if (a.scope === 'maint') {
+    allCl = allCl.filter((c) => maintCl.has(c.id));
+    insp = insp.filter((r) => maintCl.has(r.checklist_id));
+    skips = skips.filter((r) => maintCl.has(r.checklist_id));
+  }
   // Mileage log: odometer readings entered on the pre-trip ("Odometer reading", unit mi), oldest first.
   const miles = [];
   if (allCl.some((c) => c.frequency === 'daily') && id.startsWith('FUSE-VEH-')) {
@@ -655,7 +716,7 @@ route('/machine/([^/?]+)', async (id) => {
   }
   const corrFor = (type, rid) => corr.filter((c) => c.target_type === type && c.target_id === rid);
   const corrHtml = (type, rid) => corrFor(type, rid).map((c) => `<div class="small" style="margin-top:6px;padding:8px 10px;background:var(--warn-bg);border-radius:6px"><b>Correction</b> by ${esc(c.corrected_by)}, ${fmtTime(c.created_at)}: ${esc(c.reason)}</div>`).join('');
-  const corrBtn = (type, rid) => isSup() ? `<button type="button" class="btn sm" data-correct="${type}:${rid}">Add correction</button>` : '';
+  const corrBtn = (type, rid) => isAdmin() ? `<button type="button" class="btn sm" data-correct="${type}:${rid}">Add correction</button>` : '';
   const hist = [
     ...insp.map((r) => ({ at: r.performed_at, html: `${chip(FREQ[r.frequency] + ' check', r.result === 'fail' ? 'c-info' : 'c-ok')} <b>${r.result === 'fail' ? 'Done – item failed' : 'Done – all passed'}</b> · Rev ${r.revision}
       <details style="margin-top:6px"><summary class="small">${r.answers.length} item${r.answers.length === 1 ? '' : 's'} · show answers</summary><table style="margin-top:6px"><tbody>${r.answers.map((x) => `<tr><td style="width:36px">${x.seq}</td><td>${esc(x.prompt)}${x.note ? `<div class="small t-bad">${esc(x.note)}</div>` : ''}</td><td style="width:60px;font-weight:700" class="${x.answer === 'no' ? 't-bad' : 't-ok'}">${x.response ? (x.response === 'no' ? 'No' : 'Yes') : x.value != null ? esc(x.value) : (x.answer === 'no' ? 'No' : 'Yes')}</td></tr>`).join('')}</tbody></table>${r.notes ? `<p class="small">Notes: ${esc(r.notes)}</p>` : ''}</details>${corrHtml('inspection', r.id)}`, who: r.performed_by, type: 'inspection', id: r.id })),
@@ -671,12 +732,12 @@ route('/machine/([^/?]+)', async (id) => {
   <nav aria-label="Breadcrumb" class="small" style="font-weight:600"><a href="#/machines?dept=${encodeURIComponent(a.department || '')}" style="text-decoration:none">${esc(a.department || 'Machines')}</a> / ${esc(a.id)}</nav>
   <div class="head"><div class="stack" style="gap:6px"><div class="row"><h1>${esc(a.id)} · ${esc(a.name)}${clipIcon(a)}</h1>${statusChip(a.status)}</div>
     <span class="muted">${esc([a.department ? a.department + ' department' : '', a.manufacturer, a.model, a.serial ? 'Serial ' + a.serial : ''].filter(Boolean).join(' · '))}</span></div>
-    <div class="row">${isSup() ? `<a class="btn" href="#/admin/asset/${encodeURIComponent(id)}">Edit machine</a>` : ''}<a class="btn primary" href="#/m/${encodeURIComponent(id)}">Open on shop floor</a></div></div>
+    <div class="row">${isAdmin() ? `<a class="btn" href="#/admin/asset/${encodeURIComponent(id)}">Edit machine</a>` : ''}<a class="btn primary" href="#/m/${encodeURIComponent(id)}">Open on shop floor</a></div></div>
   ${a.needs_review ? `<div class="notice small"><b>Needs review:</b> ${esc(a.notes || 'Some details are missing.')}</div>` : ''}
 
   <section class="card flush" aria-labelledby="clh"><div class="row" style="justify-content:space-between;padding:18px 22px 6px"><h2 id="clh" style="margin:0">Checklists</h2>
-    ${isSup() ? `<a class="btn sm" href="#/admin/checklist/new?asset=${encodeURIComponent(id)}">+ Add checklist</a>` : ''}</div>
-    ${allCl.length ? `<div class="tablewrap"><table><thead><tr><th>Frequency</th><th>Checklist</th><th>Revision</th><th>This period</th><th>Last done</th>${isSup() ? '<th></th>' : ''}</tr></thead><tbody>
+    ${isAdmin() ? `<a class="btn sm" href="#/admin/checklist/new?asset=${encodeURIComponent(id)}">+ Add checklist</a>` : ''}</div>
+    ${allCl.length ? `<div class="tablewrap"><table><thead><tr><th>Frequency</th><th>Checklist</th><th>Revision</th><th>This period</th><th>Last done</th>${isAdmin() ? '<th></th>' : ''}</tr></thead><tbody>
     ${allCl.sort((x, y) => FREQ_ORDER.indexOf(x.frequency) - FREQ_ORDER.indexOf(y.frequency)).map((c) => {
       const s = a.checks.find((x) => x.checklist_id === c.id);
       const rv = revs.filter((r) => r.checklist_id === c.id);
@@ -686,7 +747,7 @@ route('/machine/([^/?]+)', async (id) => {
         ${rv.length > 1 ? `<details class="tiny"><summary>History</summary>${rv.map((r) => `<div>Rev ${r.revision} · ${fmtShort(r.effective_date)} · ${esc(r.change_note)}</div>`).join('')}</details>` : ''}</td>
       <td>${s ? checkStateChip(s) : chip('Inactive', 'c-grey')}</td>
       <td class="small">${s && s.last_done_at ? `${fmtTime(s.last_done_at)}<div class="muted">${esc(s.last_done_by)}</div>` : '<span class="muted">Never</span>'}</td>
-      ${isSup() ? `<td><a class="btn sm" href="#/admin/checklist/${c.id}">Edit</a></td>` : ''}</tr>`;
+      ${isAdmin() ? `<td><a class="btn sm" href="#/admin/checklist/${c.id}">Edit</a></td>` : ''}</tr>`;
     }).join('')}</tbody></table></div>` : '<p class="muted" style="padding:0 22px 18px">No checklists yet.</p>'}
   </section>
 
@@ -728,7 +789,7 @@ route('/machine/([^/?]+)', async (id) => {
     <div class="stack" style="gap:16px">
       <section class="card stack" aria-labelledby="sth"><h2 id="sth" style="margin:0">Change status</h2>
         <form id="stf" class="stack">
-          <label>New status<select name="status">${['running', 'limited', 'down'].concat(isSup() ? ['retired'] : []).map((s) => `<option value="${s}" ${s === a.status ? 'selected' : ''}>${STATUS[s]}</option>`).join('')}</select></label>
+          <label>New status<select name="status">${['running', 'limited', 'down'].concat(isAdmin() ? ['retired'] : []).map((s) => `<option value="${s}" ${s === a.status ? 'selected' : ''}>${STATUS[s]}</option>`).join('')}</select></label>
           <label>Note<input name="note" placeholder="Why?"></label>
           <label>Your name<input name="by" required value="${esc(profile.display_name)}"></label>
           <button class="btn dark" type="submit">Save status</button></form></section>
@@ -904,7 +965,9 @@ route('/exceptions', async () => {
   if (f.kind) b = b.eq('kind', f.kind);
   if (f.dept) b = b.eq('department', f.dept);
   if (f.freq) b = b.eq('frequency', f.freq);
-  const [rows, all] = await Promise.all([b, q(sb.from('v_exceptions').select('kind,review_status,asset_id,asset_name,department,detail').gte('occurred_at', since))]).then(([r, a]) => { if (r.error) throw r.error; return [r.data, a]; });
+  let [rows, all] = await Promise.all([b, q(sb.from('v_exceptions').select('kind,review_status,asset_id,checklist_id,asset_name,department,detail').gte('occurred_at', since))]).then(([r, a]) => { if (r.error) throw r.error; return [r.data, a]; });
+  rows = rows.filter((x) => canSee(x.asset_id, x.checklist_id));
+  all = all.filter((x) => canSee(x.asset_id, x.checklist_id));
   const needs = all.filter((x) => x.review_status === 'needs_review');
   const repeat = {};
   all.filter((x) => x.review_status !== 'auto_closed').forEach((x) => { repeat[x.asset_id] = repeat[x.asset_id] || { id: x.asset_id, name: x.asset_name, dept: x.department, n: 0 }; repeat[x.asset_id].n++; });
@@ -914,7 +977,7 @@ route('/exceptions', async () => {
   const skipTotal = Object.values(reasons).reduce((s, n) => s + n, 0);
   const sel = (name, opts, val, label) => `<label class="sr" for="f-${name}">${label}</label><select id="f-${name}" name="${name}">${opts.map(([v, t]) => `<option value="${v}" ${String(v) === String(val) ? 'selected' : ''}>${t}</option>`).join('')}</select>`;
   const body = `
-  <div class="head"><div><h1>Exceptions</h1><p class="muted" style="margin:4px 0 0">Checks that were skipped, missed, or done with a failed item. Machine down and not-in-use skips close automatically; the rest need a supervisor's review.</p></div>
+  <div class="head"><div><h1>Exceptions</h1><p class="muted" style="margin:4px 0 0">Checks that were skipped, missed, or done with a failed item. Machine down and not-in-use skips close automatically; the rest need a supervisor's review.${isScoped() ? ' Showing your departments only.' : ''}</p></div>
     <button class="btn" type="button" id="csv">Export CSV</button></div>
   <section class="grid g4">
     <div class="card tile"><span class="small muted">Needs review</span><span class="n t-warn">${needs.length}</span><span class="small muted">last ${f.days} days</span></div>
@@ -1054,7 +1117,7 @@ route('/manual-pages', async () => {
       if (ok) setTimeout(() => render(), 1500);
     });
   });
-}, { sup: true });
+}, { admin: true });
 
 // ---------------------------------------------------------------- reports
 route('/reports', async () => {
@@ -1118,7 +1181,7 @@ route('/reports', async () => {
     + pTable(['Done', 'Machine', 'Checklist', 'Interval', 'By', 'Result', 'Notes'], rows.map((x) => [esc(fmtTime(x.performed_at)), `<b>${esc(x.asset_id)}</b><br><span class="muted">${esc(x.a.name || '')}</span>`, `${esc(x.c.title || '')}<br><span class="muted">${esc(x.c.doc_id || '')} rev ${esc(x.revision ?? '')}</span>`, esc(FREQ[x.frequency] || x.frequency), esc(x.performed_by), x.result === 'fail' ? '<span class="bad">Failed item</span>' : '<span class="ok">Pass</span>', esc(x.notes || '')]))));
   $('#csv').addEventListener('click', () => csvDownload(`completed-checks-${f.from}-to-${f.to}.csv`, [['Done at', 'Machine ID', 'Machine', 'Department', 'Checklist', 'Document', 'Revision', 'Frequency', 'Done by group', 'Done by', 'Period start', 'Result', 'Notes'],
     ...rows.map((x) => [fmtTime(x.performed_at), x.asset_id, x.a.name || '', x.a.department || '', x.c.title || '', x.c.doc_id || '', x.revision ?? '', FREQ[x.frequency] || x.frequency, x.c.assigned_group || '', x.performed_by, x.period_start, x.result === 'fail' ? 'Failed item' : 'Pass', x.notes || ''])]));
-}, { sup: true });
+}, { admin: true });
 
 // ---------------------------------------------------------------- report helpers (tabs, PDF print)
 const REPORT_TABS = [['', 'Completed checks'], ['compliance', 'Compliance summary'], ['safety', 'Safety equipment log'], ['vehicles', 'Vehicles'], ['repairs', 'Repairs & downtime']];
@@ -1224,7 +1287,7 @@ route('/reports/compliance', async () => {
     <h2>By department</h2>${pTable(['Department', 'Done', 'Skipped', 'Missed', 'Excused', 'Completion'], byDept.map((g) => [esc(g.k), g.d, g.s, g.m ? `<span class="bad">${g.m}</span>` : 0, g.e, pctTxt(g.p)]))}
     <h2>By interval</h2>${pTable(['Interval', 'Done', 'Skipped', 'Missed', 'Excused', 'Completion'], byFreq.map((g) => [esc(g.k), g.d, g.s, g.m ? `<span class="bad">${g.m}</span>` : 0, g.e, pctTxt(g.p)]))}
     <h2>By machine and checklist</h2>${pTable(['Machine', 'Checklist', 'Interval', 'Done', 'Failed item', 'Skipped', 'Missed', 'Excused', 'Completion'], rows.map((r) => [`<b>${esc(r.a.id)}</b><br><span class="muted">${esc(r.a.name)}</span>`, `${esc(r.c.title)}<br><span class="muted">${esc(r.c.doc_id || '')}</span>`, esc(FREQ[r.c.frequency] || ''), r.nDone, r.fail, r.nSk, r.nMiss ? `<span class="bad">${r.nMiss}</span>` : 0, r.nEx, pctTxt(r.p)]))}`));
-}, { sup: true });
+}, { admin: true });
 
 // ---------------------------------------------------------------- safety equipment log (exit lights, eyewash)
 const SAFETY_TYPES = ['Emergency Exit Light', 'Eyewash Station'];
@@ -1281,7 +1344,7 @@ route('/reports/safety', async () => {
   $('#pdf').addEventListener('click', () => printReport(`Safety Equipment Test Log – ${year}`, 'Emergency exit lights (monthly 30-second / annual 90-minute test, NFPA 101 7.9.3) and eyewash stations (OSHA 1910.151(c), ANSI Z358.1)',
     pTable(['Unit', ...months.map(mName), 'Annual'], units.map((a) => [`<b>${esc(a.id.replace(/^FUSE-/, ''))}</b><br><span class="muted">${esc(label(a))}</span>`, ...months.map((m) => { const c = cell(a, m); return `<span class="${c.cls === 't-bad' ? 'bad' : c.cls === 't-ok' ? 'ok' : c.cls === 't-warn' ? 'warn' : 'muted'}">${esc(c.txt)}</span>`; }), (() => { const c = annual(a); return `<span class="${c.cls === 't-bad' ? 'bad' : c.cls === 't-ok' ? 'ok' : 'muted'}">${esc(c.txt)}</span>`; })()]))
     + (fails.length ? '<h2>Failed items</h2>' + pTable(['Unit', 'Date', 'By', 'Notes'], fails.map((x) => [esc(x.asset_id), esc(fmtDate(x.performed_at.slice(0, 10))), esc(x.performed_by), esc(x.notes || '')])) : '')));
-}, { sup: true });
+}, { admin: true });
 
 // ---------------------------------------------------------------- vehicles
 route('/reports/vehicles', async () => {
@@ -1355,7 +1418,7 @@ route('/reports/vehicles', async () => {
     <div class="tiles"><div class="tile">Miles driven<b>${totMiles.toLocaleString()}</b></div><div class="tile">Pre-trips<b>${rows.reduce((t, r) => t + r.trips, 0)}</b></div><div class="tile">Service entries<b>${svc.length}</b></div><div class="tile">Plates due in 45 days<b>${soon.length}</b></div></div>
     ${pTable(['Unit', 'Start mi', 'End mi', 'Miles', 'Pre-trips', 'Last oil change', 'Mi since oil', 'Last tire work', 'Plate due'], rows.map((r) => [`<b>${esc(r.a.id.replace(/^FUSE-/, ''))}</b><br><span class="muted">${esc(r.a.name)}</span>`, mi(r.start), mi(r.end), `<b>${mi(r.miles)}</b>`, r.trips + (r.tripFails ? ` <span class="bad">(${r.tripFails} failed)</span>` : ''), isVeh(r.a.id) ? (r.oil ? `${esc(fmtDate(r.oil.done_on))}${r.oil.odometer != null ? ' @ ' + mi(r.oil.odometer) : ''}` : 'None logged') : '—', isVeh(r.a.id) ? mi(r.oilSince) : '—', r.tire ? `${esc(fmtDate(r.tire.done_on))} · ${esc(r.tire.title)}` : 'None logged', r.plan && r.plan.next_due ? esc(fmtDate(r.plan.next_due)) : '—']))}
     <h2>Service logged</h2>${pTable(['Date', 'Unit', 'Type', 'What was done', 'Odometer', 'By'], svc.map((l) => [esc(fmtDate(l.done_on)), esc(l.a.id.replace(/^FUSE-/, '')), esc(LOG_KIND[l.kind] || l.kind), esc(l.title) + (l.notes ? `<br><span class="muted">${esc(l.notes)}</span>` : ''), mi(l.odometer), esc(l.done_by)]))}`));
-}, { sup: true });
+}, { admin: true });
 
 // ---------------------------------------------------------------- repairs and downtime
 route('/reports/repairs', async () => {
@@ -1425,7 +1488,7 @@ route('/reports/repairs', async () => {
     <h2>By machine</h2>${pTable(['Machine', 'Department', 'Problems', 'Hours down', 'Hours limited', 'Repairs', 'All work'], rows.map((r) => [`<b>${esc(r.a.id)}</b><br><span class="muted">${esc(r.a.name)}</span>`, esc(r.a.department), r.probs, r.down ? `<span class="bad">${h1(r.down)}</span>` : '0', h1(r.limited), r.repairs, r.work]))}
     <h2>Problems reported</h2>${pTable(['When', 'Machine', 'Set to', 'Problem', 'Reported by'], P.map((p) => [esc(fmtTime(p.created_at)), esc(p.asset_id), esc(ST[p.new_status] || p.new_status || '') + (p.loto ? ' · LOTO' : ''), (p.category ? `<b>${esc(p.category)}</b> · ` : '') + esc(p.description), esc(p.reported_by)]))}
     <h2>Repairs and work logged</h2>${pTable(['Date', 'Machine', 'Type', 'What was done', 'By'], L.map((l) => [esc(fmtDate(l.done_on)), esc(l.asset_id), esc(LOG_KIND[l.kind] || l.kind), esc(l.title) + (l.notes ? `<br><span class="muted">${esc(l.notes)}</span>` : ''), esc(l.done_by)]))}`));
-}, { sup: true });
+}, { admin: true });
 
 // ---------------------------------------------------------------- admin
 route('/admin(?:/(people|checklists|machines|holidays|logins))?', async (tab) => {
@@ -1470,13 +1533,16 @@ route('/admin(?:/(people|checklists|machines|holidays|logins))?', async (tab) =>
     ${hol.map((h) => `<tr><td>${fmtDate(h.day)}</td><td>${esc(h.name)}</td><td><button class="btn sm danger" data-hdel="${h.day}">Remove</button></td></tr>`).join('') || '<tr><td colspan="3" class="muted">None yet.</td></tr>'}</tbody></table></div></section>`;
   } else if (tab === 'logins') {
     const profs = await q(sb.from('profiles').select('*').order('created_at'));
+    const depts = (await q(sb.from('departments').select('name').order('sort'))).map((d) => d.name);
     const ppl = await q(sb.from('people').select('name,employee_number,active'));
     const byNum = {}; ppl.forEach((x) => { if (x.employee_number) byNum[x.employee_number.toLowerCase()] = x; });
     content = `<section class="card"><p class="small muted" style="margin-top:0">Create each login in Supabase (Authentication → Users → Add user) with the email <b>employee number@fuse.example.com</b> (for example 1042@fuse.example.com) and a password. It shows up here after the first sign-in. Add the same employee number on the People tab with the person's name; that name is recorded on everything they log. Set the role here (tablet logins can only use the tablet screens). To stop someone signing in, deactivate them on People.</p></section>
-    <section class="card flush"><div class="tablewrap"><table><thead><tr><th>Login</th><th>Display name</th><th>Role</th><th></th></tr></thead><tbody>
+    <section class="card flush"><div class="tablewrap"><table><thead><tr><th>Login</th><th>Display name</th><th>Role</th><th>Supervisor departments</th><th></th></tr></thead><tbody>
     ${profs.map((p) => `<tr><td class="small">${p.user_id === session.user.id ? esc(session.user.email) + ' (you)' : '<b>' + esc(p.login_id || '—') + '</b>'}${p.user_id === session.user.id ? '' : ''}</td>
       <td>${esc((byNum[String(p.login_id || '').toLowerCase()] || {}).name || '— no matching employee number in People —')}<input type="hidden" data-pname="${p.user_id}" value="${esc(p.display_name)}"></td>
       <td><select data-prole="${p.user_id}" aria-label="Role">${['tablet', 'supervisor', 'admin'].map((r) => `<option ${r === p.role ? 'selected' : ''}>${r}</option>`).join('')}</select></td>
+      <td>${p.role === 'supervisor' ? `<div class="row" style="gap:4px 12px;flex-wrap:wrap;max-width:420px">${depts.map((d) => `<label class="small" style="display:inline-flex;gap:4px;align-items:center;font-weight:400"><input type="checkbox" data-pdep="${p.user_id}" value="${esc(d)}" ${(p.departments || []).includes(d) ? 'checked' : ''}>${esc(d)}</label>`).join('')}
+        <label class="small" style="display:inline-flex;gap:4px;align-items:center;font-weight:600"><input type="checkbox" data-pmaint="${p.user_id}" ${p.maintenance_all ? 'checked' : ''}>All maintenance checks (plant-wide)</label></div>` : '<span class="muted small">—</span>'}</td>
       <td><button class="btn sm" data-psave="${p.user_id}">Save</button></td></tr>`).join('')}</tbody></table></div></section>`;
   }
   app.innerHTML = officeShell('/admin', `<div class="head"><h1>Admin</h1></div>
@@ -1502,12 +1568,17 @@ route('/admin(?:/(people|checklists|machines|holidays|logins))?', async (tab) =>
   if (tab === 'logins') {
     $$('[data-psave]').forEach((b) => b.addEventListener('click', () => busy(b, async () => {
       const uid = b.dataset.psave;
-      await q(sb.from('profiles').update({ role: $(`[data-prole="${uid}"]`).value, display_name: $(`[data-pname="${uid}"]`).value.trim() }).eq('user_id', uid));
+      const upd = { role: $(`[data-prole="${uid}"]`).value, display_name: $(`[data-pname="${uid}"]`).value.trim() };
+      if ($(`[data-pmaint="${uid}"]`)) {
+        upd.departments = $$(`[data-pdep="${uid}"]`).filter((c) => c.checked).map((c) => c.value);
+        upd.maintenance_all = $(`[data-pmaint="${uid}"]`).checked;
+      }
+      await q(sb.from('profiles').update(upd).eq('user_id', uid));
       if (uid === session.user.id) profile = null;
-      toast('Saved');
+      toast('Saved'); render();
     })));
   }
-}, { sup: true });
+}, { admin: true });
 
 // ---------------------------------------------------------------- checklist editor
 route('/admin/checklist/(new|[0-9a-f-]{36})', async (cid) => {
@@ -1587,7 +1658,7 @@ route('/admin/checklist/(new|[0-9a-f-]{36})', async (cid) => {
       location.hash = '#/machine/' + encodeURIComponent(isNew ? f.asset_id : c.asset_id);
     });
   });
-}, { sup: true });
+}, { admin: true });
 
 // ---------------------------------------------------------------- machine editor
 route('/admin/asset/([^/?]+)', async (aid) => {
@@ -1637,7 +1708,7 @@ route('/admin/asset/([^/?]+)', async (aid) => {
       location.hash = '#/machine/' + encodeURIComponent(id);
     });
   });
-}, { sup: true });
+}, { admin: true });
 
 // ---------------------------------------------------------------- shop floor map
 // Zoomable, clickable layout (shop-layout.svg, 1 unit = 1 ft). Pins come from assets.map_x / map_y.
@@ -1734,7 +1805,7 @@ route('/map', async () => {
     const ms = await q(sb.from('v_exceptions').select('checklist_id,period_start').eq('kind', 'missed'));
     missedSince = {}; ms.forEach((m) => { if (!missedSince[m.checklist_id] || m.period_start > missedSince[m.checklist_id]) missedSince[m.checklist_id] = m.period_start; });
   } catch (e) { missedSince = {}; }
-  let editing = qs.get('edit') === '1' && isSup();
+  let editing = qs.get('edit') === '1' && isAdmin();
   let selected = qs.get('focus') || null;   // machine id shown in the card
   let placing = null;                        // machine id being placed (edit mode)
   const placed = () => activeAssets().filter((a) => a.map_x != null && a.map_y != null);
@@ -1746,7 +1817,7 @@ route('/map', async () => {
       <label class="small">Checks<select id="mfreq"><option value="">Anything due</option>${FREQ_ORDER.filter((f) => core.status.some((c) => c.frequency === f)).map((f) => `<option value="${f}" ${f === freq ? 'selected' : ''}>${FREQ[f]}</option>`).join('')}</select></label>
       <label class="small">Department<select id="mdept"><option value="">All</option>${core.depts.map((d) => `<option ${d === dept ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select></label>
       <form id="mfind" class="row" style="gap:6px;align-items:flex-end"><label class="small">Find<input name="t" placeholder="Tag, e.g. PB-001" style="width:150px;text-transform:uppercase"></label><button class="btn" type="submit">Go</button></form>
-      ${isSup() ? `<button class="btn ${editing ? 'dark' : ''}" type="button" id="medit">${editing ? 'Done placing' : 'Place machines'}</button>` : ''}
+      ${isAdmin() ? `<button class="btn ${editing ? 'dark' : ''}" type="button" id="medit">${editing ? 'Done placing' : 'Place machines'}</button>` : ''}
     </div>
   </div>
   ${hasCols ? '' : '<div class="err">The map positions aren\'t set up in the database yet. Run <b>supabase/shop_map.sql</b> in the Supabase SQL Editor.</div>'}
