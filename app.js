@@ -1331,6 +1331,14 @@ route('/reports/checks', async () => {
   const tot = (k) => groups.reduce((s, g) => s + g[k], 0);
   const machineCell = (r) => `<b>${esc(r.asset_id)}</b><div class="tiny muted">${esc(r.a.name || '')}</div>`;
   const periodTxt = (r) => (r.period ? fmtDate(r.period) : '');
+  // No completed checks in range = no questions to show. Say so, and point to the latest completed check.
+  let noAnsTxt = '';
+  if (!tot('done')) {
+    const recent = (await q(sb.from('inspections').select('asset_id,checklist_id,frequency,performed_at,performed_by').in('asset_id', ids).order('performed_at', { ascending: false }).limit(50))).filter((x) => canSee(x.asset_id, x.checklist_id));
+    const last = recent[0];
+    noAnsTxt = `No checks were completed ${f.by === 'asset' ? 'on this machine' : 'in this department'} ${f.from === f.to ? 'on ' + fmtDate(f.from) : `between ${fmtDate(f.from)} and ${fmtDate(f.to)}`}, so there are no questions and answers to show.`
+      + (last ? ` The most recent completed check was on ${fmtDate(shopDay(last.performed_at))} (${FREQ[last.frequency] || last.frequency}${f.by === 'asset' ? '' : ', ' + last.asset_id}, by ${last.performed_by}). Widen the dates to include it.` : ' No checks have been completed yet.');
+  }
 
   const body = `${head(`<div class="row"><button class="btn" type="button" id="xlsx">Download Excel (.xlsx)</button><button class="btn primary" type="button" id="pdf">Print / Save PDF</button></div>`)}
   ${form}
@@ -1340,6 +1348,7 @@ route('/reports/checks', async () => {
     <div class="card tile"><span class="small muted">Skipped</span><span class="n ${tot('skipped') ? 't-warn' : ''}">${tot('skipped')}</span></div>
     <div class="card tile"><span class="small muted">Missed</span><span class="n ${tot('missed') ? 't-bad' : ''}">${tot('missed')}</span>${tot('due') ? `<span class="small muted">${tot('due')} due now</span>` : ''}</div>
   </section>
+  ${noAnsTxt ? `<p class="notice">${esc(noAnsTxt)}</p>` : ''}
   ${groups.map((g) => `<section class="card flush"><div style="padding:18px 22px 6px"><h2 style="margin:0">${esc(g.name)}</h2><p class="small muted" style="margin:4px 0 0">${g.done} done${g.fail ? ` · <span class="t-bad">${g.fail} with a failed item</span>` : ''}${g.skipped ? ` · ${g.skipped} skipped` : ''}${g.missed ? ` · <span class="t-bad">${g.missed} missed</span>` : ''}${g.due ? ` · ${g.due} due now` : ''}</p></div>
     <div class="tablewrap"><table><thead><tr><th>Date</th><th>Machine</th><th>Check</th><th>Period</th><th>Status</th><th>By</th><th>Details</th></tr></thead><tbody>
     ${g.rs.map((r) => `<tr><td style="white-space:nowrap">${r.at && r.kind !== 'missed' ? esc(fmtTime(r.at)) : esc(fmtDate(r.date))}</td><td>${machineCell(r)}</td>
@@ -1361,6 +1370,7 @@ route('/reports/checks', async () => {
     printReport(f.by === 'asset' ? 'Machine Maintenance History' : 'Department Maintenance History', sub + (full ? ' · every question and answer' : ''),
       `<style>tr.top td{border-bottom:none} tr.sub{page-break-inside:auto} tr.sub>td{padding:0 6px 8px 26px;border-top:none} table.ans tr{page-break-inside:avoid} table.ans{margin:2px 0 0;font-size:8.5pt} table.ans td,table.ans th{padding:1px 6px} table.ans th{background:#F7F7F8}</style>
       <div class="tiles"><div class="tile">Checks done<b>${tot('done')}</b></div><div class="tile">With a failed item<b>${tot('fail')}</b></div><div class="tile">Skipped<b>${tot('skipped')}</b></div><div class="tile">Missed<b>${tot('missed')}</b></div>${tot('due') ? `<div class="tile">Due now<b>${tot('due')}</b></div>` : ''}</div>`
+      + (noAnsTxt ? `<p class="warn" style="font-size:11pt">${esc(noAnsTxt)}</p>` : '')
       + (groups.map((g) => `<h2>${esc(g.name)} <span class="muted" style="font-weight:400;font-size:10pt">· ${g.done} done${g.fail ? `, ${g.fail} with a failed item` : ''}${g.skipped ? `, ${g.skipped} skipped` : ''}${g.missed ? `, ${g.missed} missed` : ''}${g.due ? `, ${g.due} due now` : ''}</span></h2>` + gTable(g)).join('') || '<p>No checks were done, skipped or missed in this date range.</p>')
       + `<p class="muted" style="font-size:8.5pt;margin-top:10px">Each completed check is shown as it was answered on the floor, against the checklist revision in use at the time. Answers can't be edited after saving; any later correction is shown with who made it and when.</p>`);
   });
@@ -1386,22 +1396,37 @@ route('/reports/checks', async () => {
       sum.addRow(['Interval', 'Done', 'With a failed item', 'Skipped', 'Missed', 'Due now']); styleHead(sum, sum.rowCount);
       groups.forEach((g) => sum.addRow([g.name, g.done, g.fail, g.skipped, g.missed, g.due]));
       sum.addRow(['Total', tot('done'), tot('fail'), tot('skipped'), tot('missed'), tot('due')]).font = { bold: true };
-      const cols = [['Date', 12], ['Time', 10], ['Machine ID', 12], ['Machine', 28], ['Department', 14], ['Checklist', 34], ['Document', 14], ['Revision', 9], ['Period start', 12], ['Status', 18], ['By', 18], ['Details', 60], ['Corrections', 40], ['Record ID', 38]];
+      if (noAnsTxt) { sum.addRow([]); sum.addRow([noAnsTxt]).font = { bold: true, color: { argb: 'FFB45309' } }; }
+      sum.addRow([]);
+      sum.addRow(['Every question and answer is on the interval tabs (' + groups.map((g) => g.name).join(', ') + '). The "All answers" tab has them in one list for filtering.']).font = { italic: true };
+      // One tab per interval: each check on a shaded row, with every question and answer on the rows under it.
+      // The check's date, machine and checklist repeat (in grey) on each answer row so filters still work.
+      const cols = [['Date', 12], ['Time', 10], ['Machine ID', 14], ['Machine', 26], ['Checklist', 34], ['Status', 18], ['By', 16], ['#', 5], ['Question', 56], ['Acceptance criteria', 36], ['Answer', 12], ['Note / details', 48], ['Record ID', 38]];
+      const grey = { color: { argb: 'FF8A8F96' } }, red = { bold: true, color: { argb: 'FF991B1B' } }, green = { bold: true, color: { argb: 'FF166534' } };
+      const wrap = { wrapText: true, vertical: 'top' };
       groups.forEach((g) => {
         const ws = wb.addWorksheet(g.name.slice(0, 31), { views: [{ state: 'frozen', ySplit: 1 }] });
         ws.columns = cols.map(([header, width]) => ({ header, width }));
         styleHead(ws, 1);
         g.rs.forEach((r) => {
-          const row = ws.addRow([xlDate(r.date), r.at && r.kind !== 'missed' ? fmtClock(r.at) : '', r.asset_id, r.a.name || '', r.a.department || '', r.c.title || '', r.c.doc_id || '', r.rev ?? '', r.period ? xlDate(r.period) : '', CH_STATUS[r.kind][0], r.by || '', r.detail || '', corrTxt(r), r.id || '']);
-          row.getCell(1).numFmt = 'mmm d, yyyy'; row.getCell(9).numFmt = 'mmm d, yyyy';
-          row.getCell(12).alignment = { wrapText: true, vertical: 'top' };
-          if (['fail', 'missed'].includes(r.kind)) row.getCell(10).font = { bold: true, color: { argb: 'FF991B1B' } };
+          const base = [xlDate(r.date), r.at && r.kind !== 'missed' ? fmtClock(r.at) : '', r.asset_id, r.a.name || '', `${r.c.title || ''}${r.c.doc_id ? ` (${r.c.doc_id}${r.rev != null ? ' rev ' + r.rev : ''})` : ''}`, CH_STATUS[r.kind][0], r.by || ''];
+          const row = ws.addRow([...base, '', '', '', '', [r.detail, corrTxt(r)].filter(Boolean).join('\n'), r.id || '']);
+          row.eachCell({ includeEmpty: true }, (c, n) => { if (n <= cols.length) { c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF3F4F6' } }; c.font = { bold: n <= 7 }; c.alignment = wrap; c.border = { top: { style: 'thin', color: { argb: 'FFBFC3C8' } } }; } });
+          row.getCell(1).numFmt = 'mmm d, yyyy';
+          if (['fail', 'missed'].includes(r.kind)) row.getCell(6).font = red;
+          (r.answers || []).forEach((y) => {
+            const a = ws.addRow([...base, y.seq, `${y.area ? y.area + ' · ' : ''}${y.prompt || ''}`, y.criteria || '', ansText(y), y.note || '', r.id || '']);
+            for (let n = 1; n <= 7; n++) a.getCell(n).font = grey;
+            a.getCell(1).numFmt = 'mmm d, yyyy';
+            [9, 10, 12].forEach((n) => { a.getCell(n).alignment = wrap; });
+            a.getCell(11).font = y.answer === 'no' ? red : green;
+          });
         });
         ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: cols.length } };
       });
       const done = rows.filter((r) => r.answers && r.answers.length);
       if (done.length) {
-        const ws = wb.addWorksheet('Questions & answers', { views: [{ state: 'frozen', ySplit: 1 }] });
+        const ws = wb.addWorksheet('All answers', { views: [{ state: 'frozen', ySplit: 1 }] });
         ws.columns = [['Date', 12], ['Time', 10], ['Interval', 14], ['Machine ID', 12], ['Machine', 26], ['Department', 14], ['Checklist', 30], ['Document', 12], ['Revision', 9], ['Period start', 12], ['By', 18], ['#', 5], ['Area', 16], ['Question', 60], ['Acceptance criteria', 40], ['Answer', 12], ['OK', 6], ['Note', 40], ['Record ID', 38]].map(([header, width]) => ({ header, width }));
         styleHead(ws, 1);
         FREQ_ORDER.forEach((fr) => done.filter((r) => r.freq === fr).forEach((r) => r.answers.forEach((y) => {
@@ -1411,6 +1436,7 @@ route('/reports/checks', async () => {
         })));
         ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: 19 } };
       }
+      if (groups.length) wb.views = [{ activeTab: 1 }]; // open on the first interval tab, where the answers are
       const buf = await wb.xlsx.writeBuffer();
       const a = document.createElement('a');
       a.href = URL.createObjectURL(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
