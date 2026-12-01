@@ -61,14 +61,20 @@ For the shop floor map, also run `supabase/shop_map.sql`. It only fills in posit
 `schema.sql` removes the first version's `equipment`, `tasks` and `log` tables, which were empty, and keeps `holidays`. Both files are safe to run again.
 
 ### 3. Logins
-Turn sign-ups off in **Authentication → Providers → Email → Allow new users to sign up**, so only people you create can get in. Then:
+Turn sign-ups off in **Authentication → Providers → Email → Allow new users to sign up**, so only people you create can get in.
 
-- **Supervisors and office users:** create each one in **Authentication → Users → Add user**. After they sign in once, an admin sets their role on **Admin → Logins**.
-- **Tablets:** create one login per tablet (or one shared login), such as `prefab-tablet@…`. Sign in once on each tablet. New logins start as `tablet`, which can run checks but can't change machines, checklists or reviews.
-- **Admin:** `seed.sql` makes `mike@fuse.example.com` an admin. Change that email in the file first if you need a different one.
+Logins are made on the site, on **Admin → People** (admins only):
+- **New person:** fill in employee #, name and department, pick a login role (`tablet`, `supervisor` or `admin`, or *No login*) and a starting password, then **Add**. They sign in with their employee number and that password.
+- **Existing person:** use **Create login** or **Reset password** in the Login column.
+- **Supervisors:** set which departments they see on **Admin → Logins**.
+- **Leavers:** **Deactivate** them on People. They can't sign in, and their history stays.
+
+This works through the `manage-login` function in `supabase/functions/manage-login/` (deployed to Supabase). It runs on Supabase's servers, so the secret key never reaches the browser, and it only answers admin logins. Logins are stored as `<employee number>@fuse.example.com` in Supabase Authentication.
+
+Click any column heading on the People and Logins tables to sort by it; click again to reverse.
 
 ### 4. Fill it in
-1. **People.** On **Admin → People**, add everyone who does maintenance, with their department.
+1. **People.** On **Admin → People**, add everyone who does maintenance, with their department and login.
 2. **Checklists.** On **Admin → Checklists → New checklist**, add one per machine per frequency. Put your name in **Approved by** to release it.
 3. **Holidays.** On **Admin → Holidays**, add the days the shop is closed so daily checks aren't marked missed.
 4. **QR labels (optional).** On each machine page, click **Print label**.
