@@ -1876,6 +1876,19 @@ route('/reports/repairs', async () => {
 }, { admin: true });
 
 // ---------------------------------------------------------------- admin
+// A machine's departments are just the boxes checked. The first checked one (in department order) is stored as
+// assets.department, which the label, reports and supervisor screens read; the rest go in asset_departments.
+function splitDepts(list) {
+  const set = new Set(list);
+  const ordered = core.depts.filter((d) => set.has(d)).concat(list.filter((d) => !core.depts.includes(d)));
+  return { department: ordered[0] || null, shared: ordered.slice(1) };
+}
+async function saveAssetDepts(id, list) {
+  const { department, shared } = splitDepts(list);
+  await q(sb.from('assets').update({ department }).eq('id', id));
+  await q(sb.from('asset_departments').delete().eq('asset_id', id));
+  if (shared.length) await q(sb.from('asset_departments').insert(shared.map((d) => ({ asset_id: id, department: d }))));
+}
 route('/admin(?:/(people|checklists|machines|holidays|logins|departments))?', async (tab) => {
   tab = tab || 'checklists';
   app.innerHTML = officeShell('/admin', '<div class="loading">Loading…</div>');
@@ -1893,15 +1906,12 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments))?', as
       <td>${c.approved_by ? esc(c.approved_by) : '<span class="t-bad" style="font-weight:600">Not approved</span>'}</td><td><a class="btn sm" href="#/admin/checklist/${c.id}">Edit</a></td></tr>`).join('') || '<tr><td colspan="6" class="muted">None yet.</td></tr>'}
     </tbody></table></div></section>`;
   } else if (tab === 'machines') {
-    const dcell = (a, d) => d === a.department
-      ? `<td data-sv="2" style="text-align:center"><input type="checkbox" checked disabled title="Main department" aria-label="${esc(d)} (main)" style="width:20px;height:20px"></td>`
-      : `<td data-sv="${a.shared.includes(d) ? 1 : 0}" style="text-align:center"><input type="checkbox" data-mdep="${esc(a.id)}" value="${esc(d)}" ${a.shared.includes(d) ? 'checked' : ''} aria-label="${esc(a.id)} in ${esc(d)}" style="width:20px;height:20px"></td>`;
+    const inDept = (a, d) => d === a.department || a.shared.includes(d);
     content = `<div class="row" style="justify-content:space-between"><p class="muted" style="margin:0">${core.assets.length} machines (${core.assets.filter((a) => a.needs_review).length} flagged needs review).</p><a class="btn primary" href="#/admin/asset/new">+ Add machine</a></div>
-    <section class="card"><p class="small muted" style="margin:0">Check every department each machine belongs to; it shows up in each one it's checked in. The <b>main department</b> is the one printed on its label and used to group reports, and is always checked. Changes save as soon as you click.</p></section>
-    <section class="card flush"><div class="tablewrap"><table id="mtab"><thead><tr><th>Tag</th><th>Name</th><th>Main department</th>${core.depts.map((d) => `<th style="text-align:center;font-size:12px;white-space:normal;min-width:64px">${esc(d)}</th>`).join('')}<th>Status</th><th data-nosort></th></tr></thead><tbody>
+    <section class="card"><p class="small muted" style="margin:0">Check every department each machine belongs to; it shows up in each one that's checked. Changes save as soon as you click.</p></section>
+    <section class="card flush"><div class="tablewrap"><table id="mtab"><thead><tr><th>Tag</th><th>Name</th>${core.depts.map((d) => `<th style="text-align:center;font-size:12px;white-space:normal;min-width:64px">${esc(d)}</th>`).join('')}<th>Status</th><th data-nosort></th></tr></thead><tbody>
     ${core.assets.map((a) => `<tr><td class="tag">${esc(a.id)}</td><td>${esc(a.name)}${a.needs_review ? ' ' + chip('Needs review', 'c-acc') : ''}</td>
-      <td data-sv="${esc(a.department || '')}"><select data-mmain="${esc(a.id)}" aria-label="Main department for ${esc(a.id)}"><option value="">—</option>${core.depts.map((d) => `<option ${d === a.department ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select></td>
-      ${core.depts.map((d) => dcell(a, d)).join('')}<td>${statusChip(a.status)}</td><td><a class="btn sm" href="#/admin/asset/${encodeURIComponent(a.id)}">Edit</a></td></tr>`).join('')}
+      ${core.depts.map((d) => `<td data-sv="${inDept(a, d) ? 1 : 0}" style="text-align:center"><input type="checkbox" data-mdep="${esc(a.id)}" value="${esc(d)}" ${inDept(a, d) ? 'checked' : ''} aria-label="${esc(a.id)} in ${esc(d)}" style="width:20px;height:20px"></td>`).join('')}<td>${statusChip(a.status)}</td><td><a class="btn sm" href="#/admin/asset/${encodeURIComponent(a.id)}">Edit</a></td></tr>`).join('')}
     </tbody></table></div></section>`;
   } else if (tab === 'people') {
     const people = await q(sb.from('people').select('*').order('name'));
@@ -2033,27 +2043,16 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments))?', as
     makeSortable($('#mtab'), 'machines');
     $$('[data-mdep]').forEach((c) => c.addEventListener('change', async () => {
       const id = c.dataset.mdep, d = c.value, a = core.assetById[id];
-      c.disabled = true;
+      const boxes = $$(`[data-mdep="${CSS.escape(id)}"]`);
+      boxes.forEach((x) => { x.disabled = true; });
       try {
-        if (c.checked) { await q(sb.from('asset_departments').insert({ asset_id: id, department: d })); a.shared.push(d); }
-        else { await q(sb.from('asset_departments').delete().eq('asset_id', id).eq('department', d)); a.shared = a.shared.filter((x) => x !== d); }
+        await saveAssetDepts(id, boxes.filter((x) => x.checked).map((x) => x.value));
+        const { department, shared } = splitDepts(boxes.filter((x) => x.checked).map((x) => x.value));
+        a.department = department; a.shared = shared;
         c.closest('td').dataset.sv = c.checked ? 1 : 0;
         toast(`${id}: ${c.checked ? 'added to' : 'removed from'} ${d}`);
       } catch (e) { c.checked = !c.checked; toast(errMsg(e), true); }
-      c.disabled = false;
-    }));
-    $$('[data-mmain]').forEach((sel) => sel.addEventListener('change', async () => {
-      const id = sel.dataset.mmain, a = core.assetById[id], d = sel.value;
-      if (!d) { sel.value = a.department || ''; toast('Every machine needs a main department.', true); return; }
-      sel.disabled = true;
-      try {
-        await q(sb.from('assets').update({ department: d }).eq('id', id));
-        // The old main department stays checked (as a shared department) so the machine doesn't drop out of it; uncheck it if it doesn't belong.
-        const keep = a.department && a.department !== d ? [a.department] : [];
-        await q(sb.from('asset_departments').delete().eq('asset_id', id).eq('department', d));
-        if (keep.length && !a.shared.includes(keep[0])) await q(sb.from('asset_departments').insert({ asset_id: id, department: keep[0] }));
-        toast(`${id}: main department is now ${d}`); render();
-      } catch (e) { sel.value = a.department || ''; sel.disabled = false; toast(errMsg(e), true); }
+      boxes.forEach((x) => { x.disabled = false; });
     }));
   }
   if (tab === 'departments') {
@@ -2206,7 +2205,6 @@ route('/admin/asset/([^/?]+)', async (aid) => {
   <form id="af" class="stack" style="gap:18px"><section class="card grid g3">
     ${inp('Fuse Asset ID', 'id', a.id, isNew ? 'required placeholder="FUSE-XXX-001" pattern="[A-Za-z0-9-]+"' : 'disabled')}
     ${inp('Name', 'name', a.name, 'required')}
-    <label>Main department<select name="department" id="maindept" required><option value="">Pick one</option>${core.depts.map((d) => `<option ${d === a.department ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select></label>
     ${inp('CPA ID', 'cpa_id', a.cpa_id)}${inp('Type', 'asset_type', a.asset_type)}${inp('Location / bay', 'location', a.location)}
     ${inp('Manufacturer', 'manufacturer', a.manufacturer)}${inp('Model', 'model', a.model)}${inp('Serial number', 'serial', a.serial)}
     <label>Parent machine<select name="parent_id"><option value="">None</option>${core.assets.filter((x) => x.id !== a.id).map((x) => `<option value="${esc(x.id)}" ${x.id === a.parent_id ? 'selected' : ''}>${esc(x.id)}</option>`).join('')}</select></label>
@@ -2215,26 +2213,19 @@ route('/admin/asset/([^/?]+)', async (aid) => {
     <label>OSHA regulated${tri('osha', a.osha)}</label><label>Lockout/tagout required${tri('loto', a.loto)}</label><label>Certification required${tri('cert_required', a.cert_required)}</label>
   </section>
   <section class="card"><fieldset style="border:0;padding:0;margin:0"><legend style="font-weight:700;margin-bottom:4px">Departments</legend>
-    <p class="small muted" style="margin:0 0 10px">Check every department this machine belongs to. The main department (printed on its label) is always included.</p>
-    <div class="row">${core.depts.map((d) => `<label style="flex-direction:row;align-items:center;font-weight:500"><input type="checkbox" name="shared" value="${esc(d)}" ${a.shared.includes(d) || d === a.department ? 'checked' : ''} ${d === a.department ? 'disabled' : ''} style="width:20px;height:20px"> ${esc(d)}</label>`).join('')}</div></fieldset></section>
+    <p class="small muted" style="margin:0 0 10px">Check every department this machine belongs to.</p>
+    <div class="row">${core.depts.map((d) => `<label style="flex-direction:row;align-items:center;font-weight:500"><input type="checkbox" name="shared" value="${esc(d)}" ${a.shared.includes(d) || d === a.department ? 'checked' : ''} style="width:20px;height:20px"> ${esc(d)}</label>`).join('')}</div></fieldset></section>
   <section class="card stack">${isNew ? '' : `<label>Active / Inactive<select name="active"><option value="1" ${a.status !== 'retired' ? 'selected' : ''}>Active – checks come due</option><option value="0" ${a.status === 'retired' ? 'selected' : ''}>Inactive – keep the record, no checks due</option></select></label>`}<label>Notes<textarea name="notes" rows="3">${esc(a.notes || '')}</textarea></label>
     <label style="flex-direction:row;align-items:center;gap:10px;font-weight:500"><input type="checkbox" name="needs_review" ${a.needs_review ? 'checked' : ''} style="width:20px;height:20px"> Needs review (missing details)</label></section>
   <div class="row"><button class="btn primary" type="submit">Save</button><a class="btn" href="#/admin/machines">Cancel</a></div></form>`, await exceptionBadge());
-  // The main department's box is always checked and locked; switching main leaves the old one checked.
-  $('#maindept').addEventListener('change', (e) => {
-    $$('input[name=shared]', $('#af')).forEach((c) => {
-      if (c.disabled) { c.disabled = false; c.checked = true; }
-      if (c.value === e.target.value) { c.checked = true; c.disabled = true; }
-    });
-  });
   $('#af').addEventListener('submit', (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
     const g = (k) => (fd.get(k) || '').toString().trim();
     const triV = (k) => (g(k) === '' ? null : g(k) === 'true');
     const id = isNew ? g('id').toUpperCase() : a.id;
-    const row = { name: g('name'), department: g('department'), cpa_id: g('cpa_id') || null, asset_type: g('asset_type'), location: g('location'), manufacturer: g('manufacturer'), model: g('model'), serial: g('serial'), parent_id: g('parent_id') || null, criticality: g('criticality'), in_service: g('in_service'), osha: triV('osha'), loto: triV('loto'), cert_required: triV('cert_required'), notes: g('notes'), needs_review: fd.get('needs_review') === 'on' };
-    const shared = fd.getAll('shared').filter((d) => d !== row.department);
+    const row = { name: g('name'), cpa_id: g('cpa_id') || null, asset_type: g('asset_type'), location: g('location'), manufacturer: g('manufacturer'), model: g('model'), serial: g('serial'), parent_id: g('parent_id') || null, criticality: g('criticality'), in_service: g('in_service'), osha: triV('osha'), loto: triV('loto'), cert_required: triV('cert_required'), notes: g('notes'), needs_review: fd.get('needs_review') === 'on' };
+    const depts = fd.getAll('shared');
     busy($('button[type=submit]', e.target), async () => {
       if (isNew) await q(sb.from('assets').insert({ id, ...row }));
       else await q(sb.from('assets').update(row).eq('id', id));
@@ -2242,8 +2233,7 @@ route('/admin/asset/([^/?]+)', async (aid) => {
         const wantInactive = g('active') === '0', isInactive = a.status === 'retired';
         if (wantInactive !== isInactive) await q(sb.rpc('set_asset_status', { p_asset: id, p_status: wantInactive ? 'retired' : 'running', p_note: wantInactive ? 'Marked inactive in the machine editor' : 'Marked active in the machine editor', p_by: profile.display_name }));
       }
-      await q(sb.from('asset_departments').delete().eq('asset_id', id));
-      if (shared.length) await q(sb.from('asset_departments').insert(shared.map((d) => ({ asset_id: id, department: d }))));
+      await saveAssetDepts(id, depts);
       toast('Saved');
       location.hash = '#/machine/' + encodeURIComponent(id);
     });
