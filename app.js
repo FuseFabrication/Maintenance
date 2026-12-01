@@ -1195,7 +1195,7 @@ route('/reports/completed', async () => {
   const sel = (name, opts, val, label) => `<label class="sr" for="r-${name}">${label}</label><select id="r-${name}" name="${name}">${opts.map(([v, t]) => `<option value="${esc(v)}" ${String(v) === String(val) ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>`;
   const body = `
   <div class="head"><div><h1>Reports</h1><p class="muted" style="margin:4px 0 0">Every completed check: what was done, when, and by whom. Skipped and missed checks are on the Exceptions page.</p></div>
-    <div class="row"><button class="btn" type="button" id="csv">Export CSV (Excel)</button><button class="btn primary" type="button" id="pdf">Print / Save PDF</button></div></div>
+    <div class="row"><button class="btn" type="button" id="csv">Export CSV (Excel)</button><button class="btn primary" type="button" id="pdf">Open PDF</button></div></div>
   ${reportTabs('completed')}
   <section class="grid g4">
     <div class="card tile"><span class="small muted">Checks completed</span><span class="n">${rows.length}</span><span class="small muted">${fmtShort(f.from)} to ${fmtShort(f.to)}</span></div>
@@ -1340,7 +1340,7 @@ route('/reports/checks', async () => {
       + (last ? ` The most recent completed check was on ${fmtDate(shopDay(last.performed_at))} (${FREQ[last.frequency] || last.frequency}${f.by === 'asset' ? '' : ', ' + last.asset_id}, by ${last.performed_by}). Widen the dates to include it.` : ' No checks have been completed yet.');
   }
 
-  const body = `${head(`<div class="row"><button class="btn" type="button" id="xlsx">Download Excel (.xlsx)</button><button class="btn primary" type="button" id="pdf">Print / Save PDF</button></div>`)}
+  const body = `${head(`<div class="row"><button class="btn" type="button" id="xlsx">Download Excel (.xlsx)</button><button class="btn primary" type="button" id="pdf">Open PDF</button></div>`)}
   ${form}
   <section class="grid g4">
     <div class="card tile"><span class="small muted">Checks done</span><span class="n">${tot('done')}</span><span class="small muted">${fmtShort(f.from)} to ${fmtShort(f.to)}</span></div>
@@ -1571,7 +1571,7 @@ function printReport(title, sub, sectionsHtml) {
   const w = pendingPrintWin && !pendingPrintWin.closed ? pendingPrintWin : window.open('', '_blank');
   pendingPrintWin = null;
   if (w) w.document.open();
-  if (!w) { toast('Allow pop-ups for this site to print or save the PDF', true); return; }
+  if (!w) { toast('Allow pop-ups for this site to open the PDF', true); return; }
   const by = profile && profile.display_name ? profile.display_name : '';
   w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title>
   <style>
@@ -1585,11 +1585,17 @@ function printReport(title, sub, sectionsHtml) {
     .tiles{display:flex;gap:10px;margin:6px 0 4px} .tile{border:1px solid #BFC3C8;border-radius:6px;padding:6px 10px} .tile b{display:block;font-size:15pt}
     .sign{display:flex;gap:40px;margin-top:28px} .sign div{flex:1;border-top:1px solid #1C1F23;padding-top:4px;font-size:9pt;color:#555}
     footer{margin-top:14px;font-size:8.5pt;color:#666}
+    .bar{position:sticky;top:0;z-index:5;display:flex;gap:10px;align-items:center;justify-content:flex-end;padding:10px 16px;background:#1C1F23;color:#fff;font-size:10.5pt}
+    .bar span{margin-right:auto;opacity:.8} .bar button{font:inherit;font-weight:600;border:0;border-radius:8px;padding:8px 16px;cursor:pointer;background:#fff;color:#1C1F23} .bar button.pri{background:#C2410C;color:#fff}
+    @media screen{body{background:#E5E7EB} .page{background:#fff;width:11in;max-width:calc(100% - 32px);box-sizing:border-box;margin:16px auto;padding:12mm;box-shadow:0 2px 10px rgba(0,0,0,.15)}}
+    @media print{.bar{display:none}}
   </style></head><body>
+  <div class="bar"><span>To keep a copy, click Save as PDF and choose "Save as PDF" as the printer.</span><button type="button" class="pri" onclick="window.print()">Save as PDF</button><button type="button" onclick="window.print()">Print</button></div>
+  <div class="page">
   <header><div><h1>${esc(title)}</h1><div class="sub">${esc(sub)}</div></div><img src="${new URL('logo-fuse.png', location.href).href}" alt="Fuse Fabrication &amp; Machine"></header>
   ${sectionsHtml}
   <footer>Fuse Asset Maintenance · generated ${esc(new Date().toLocaleString())}${by ? ' by ' + esc(by) : ''}</footer>
-  <script>window.onload=function(){setTimeout(function(){window.print()},300)}<\/script></body></html>`);
+  </div></body></html>`);
   w.document.close();
 }
 // Plain HTML table for the printable copy.
@@ -1604,7 +1610,7 @@ const selOpt = (name, opts, val, label) => `<label>${label}<select name="${name}
 function wireRange(path) {
   $$('#rf select, #rf input').forEach((s) => s.addEventListener('change', () => { location.hash = `#/reports/${path}?` + new URLSearchParams(formData($('#rf'))); }));
 }
-const exportBtns = '<div class="row"><button class="btn" type="button" id="csv">Export CSV (Excel)</button><button class="btn primary" type="button" id="pdf">Print / Save PDF</button></div>';
+const exportBtns = '<div class="row"><button class="btn" type="button" id="csv">Export CSV (Excel)</button><button class="btn primary" type="button" id="pdf">Open PDF</button></div>';
 
 // ---------------------------------------------------------------- compliance summary
 route('/reports/compliance', async () => {
