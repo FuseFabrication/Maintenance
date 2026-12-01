@@ -111,6 +111,54 @@ async function busy(btn, fn) {
   btn.disabled = true; btn.textContent = 'Saving…';
   try { await fn(); } catch (e) { toast(errMsg(e), true); } finally { btn.disabled = false; btn.textContent = label; }
 }
+// Click a column heading to sort the table by it; click again to flip the order.
+// A cell can give its sort value in data-sv (for cells holding inputs or chips).
+// Headings marked data-nosort (or left blank) aren't sortable. The choice is kept while the page is open.
+const sortState = {};
+function makeSortable(table, id) {
+  if (!table) return;
+  const ths = $$('thead th', table);
+  const apply = () => {
+    const st = sortState[id];
+    ths.forEach((th, i) => {
+      if (th.hasAttribute('data-nosort')) return;
+      th.setAttribute('aria-sort', st && st.col === i ? (st.dir > 0 ? 'ascending' : 'descending') : 'none');
+      const a = th.querySelector('.sarrow'); if (a) a.textContent = st && st.col === i ? (st.dir > 0 ? '▲' : '▼') : '';
+    });
+    if (!st) return;
+    const tb = table.tBodies[0];
+    const rows = [...tb.rows].filter((r) => r.cells.length > 1);
+    const val = (r) => { const c = r.cells[st.col]; return c ? String(c.dataset.sv != null ? c.dataset.sv : c.textContent).trim() : ''; };
+    rows.sort((a, b) => {
+      const x = val(a), y = val(b);
+      if (!x !== !y) return x ? -1 : 1; // blanks always last
+      return st.dir * x.localeCompare(y, undefined, { numeric: true, sensitivity: 'base' });
+    });
+    rows.forEach((r) => tb.appendChild(r));
+  };
+  ths.forEach((th, i) => {
+    if (th.hasAttribute('data-nosort') || !th.textContent.trim()) { th.setAttribute('data-nosort', ''); return; }
+    th.innerHTML = `<button type="button" class="sorth">${th.innerHTML}<span class="sarrow" aria-hidden="true"></span></button>`;
+    th.querySelector('button').addEventListener('click', () => {
+      const st = sortState[id];
+      sortState[id] = st && st.col === i ? { col: i, dir: -st.dir } : { col: i, dir: 1 };
+      apply();
+    });
+  });
+  apply();
+}
+// Logins (Supabase Auth users) are created and reset by the manage-login function,
+// which runs on Supabase's servers and only answers admins.
+async function manageLogin(body) {
+  const { data, error } = await sb.functions.invoke('manage-login', { body });
+  if (error) {
+    let msg = error.message;
+    try { const j = await error.context.json(); if (j && j.error) msg = j.error; } catch (e) { /* keep message */ }
+    throw new Error(msg);
+  }
+  if (data && data.error) throw new Error(data.error);
+  return data;
+}
 
 // ------------------------------------------------------------------ session / roles
 let session = null;
@@ -1513,17 +1561,40 @@ route('/admin(?:/(people|checklists|machines|holidays|logins))?', async (tab) =>
     </tbody></table></div></section>`;
   } else if (tab === 'people') {
     const people = await q(sb.from('people').select('*').order('name'));
-    content = `<section class="card"><h2>Add a person</h2><form id="pf" class="row" style="align-items:flex-end">
+    let logins = null, loginErr = '';
+    try { logins = {}; (await manageLogin({ action: 'list' })).logins.forEach((l) => { logins[l.login_id] = l; }); } catch (e) { logins = null; loginErr = errMsg(e); }
+    const roleSel = (name, val) => `<select name="${name}" aria-label="Login role">${['tablet', 'supervisor', 'admin'].map((r) => `<option ${r === val ? 'selected' : ''}>${r}</option>`).join('')}</select>`;
+    const loginCell = (p) => {
+      if (!logins) return '<td data-sv=""><span class="muted small">—</span></td>';
+      const num = String(p.employee_number || '').trim().toLowerCase();
+      if (!num) return '<td data-sv=""><span class="muted small">Needs an employee #</span></td>';
+      const l = logins[num];
+      const formBody = l ? `<input name="password" type="text" required minlength="6" autocomplete="off" placeholder="New password" aria-label="New password for ${esc(p.name)}" style="max-width:150px"><button class="btn sm dark" type="submit">Save</button>`
+        : `${roleSel('role', 'tablet')}<input name="password" type="text" required minlength="6" autocomplete="off" placeholder="Starting password" aria-label="Starting password for ${esc(p.name)}" style="max-width:150px"><button class="btn sm dark" type="submit">Create</button>`;
+      return `<td data-sv="${l ? esc(l.role || 'login') : ''}"><div class="row" style="gap:6px">${l ? chip(l.role || 'login', l.role === 'admin' ? 'c-info' : l.role === 'supervisor' ? 'c-acc' : 'c-ok') : '<span class="muted small">No login</span>'}
+        <button class="btn sm" type="button" data-ltog="${p.id}">${l ? 'Reset password' : 'Create login'}</button></div>
+        <form data-lform="${p.id}" data-act="${l ? 'reset' : 'create'}" data-num="${esc(num)}" data-name="${esc(p.name)}" class="row" style="gap:6px;margin-top:6px" hidden>${formBody}</form></td>`;
+    };
+    content = `<section class="card"><h2>Add a person</h2><form id="pf" class="stack">
+      <div class="row" style="align-items:flex-end">
       <label>Employee #<input name="employee_number" required autocapitalize="off" style="max-width:120px"></label>
       <label style="flex:1 1 220px">Full name<input name="name" required></label>
       <label>Department<select name="department"><option value="">—</option>${core.depts.map((d) => `<option>${esc(d)}</option>`).join('')}</select></label>
-      <label>Role<input name="role_label" value="Operator"></label><button class="btn primary" type="submit">Add</button></form></section>
-    <section class="card flush"><div class="tablewrap"><table><thead><tr><th>Employee #</th><th>Name</th><th>Department</th><th>Role</th><th>Status</th><th></th></tr></thead><tbody>
-    ${people.map((p) => `<tr><td><input data-pnum="${p.id}" value="${esc(p.employee_number || '')}" aria-label="Employee number for ${esc(p.name)}" style="max-width:110px"></td><td style="font-weight:600">${esc(p.name)}</td>
-      <td><select data-pdept="${p.id}" aria-label="Department for ${esc(p.name)}"><option value="">—</option>${core.depts.map((d) => `<option ${d === p.department ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select></td>
+      <label>Job title<input name="role_label" value="Operator"></label></div>
+      ${logins ? `<div class="row" style="align-items:flex-end">
+      <label>Login<select name="login_role"><option value="">No login</option>${['tablet', 'supervisor', 'admin'].map((r) => `<option ${r === 'tablet' ? 'selected' : ''} value="${r}">${r}</option>`).join('')}</select></label>
+      <label>Starting password<input name="password" type="text" minlength="6" autocomplete="off" placeholder="At least 6 characters" style="max-width:200px"></label>
+      <button class="btn primary" type="submit">Add</button></div>
+      <p class="small muted" style="margin:0">They sign in with their employee number and this password. <b>tablet</b> logins only see the floor screens; <b>supervisor</b> and <b>admin</b> also get the office screens (set a supervisor's departments on the Logins tab).</p>`
+        : `<div class="row"><button class="btn primary" type="submit">Add</button></div><p class="err" style="margin:0">Logins can't be created from here right now: ${esc(loginErr)}</p>`}
+      </form></section>
+    <section class="card flush"><div class="tablewrap"><table id="ptab"><thead><tr><th>Employee #</th><th>Name</th><th>Department</th><th>Job title</th><th>Status</th><th>Login</th><th data-nosort></th></tr></thead><tbody>
+    ${people.map((p) => `<tr><td data-sv="${esc(p.employee_number || '')}"><input data-pnum="${p.id}" value="${esc(p.employee_number || '')}" aria-label="Employee number for ${esc(p.name)}" style="max-width:110px"></td><td style="font-weight:600">${esc(p.name)}</td>
+      <td data-sv="${esc(p.department || '')}"><select data-pdept="${p.id}" aria-label="Department for ${esc(p.name)}"><option value="">—</option>${core.depts.map((d) => `<option ${d === p.department ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select></td>
       <td>${esc(p.role_label)}</td>
       <td>${!p.confirmed ? chip('Added on a tablet – confirm', 'c-acc') : p.active ? chip('Active', 'c-ok') : chip('Inactive', 'c-grey')}</td>
-      <td class="row" style="gap:6px">${!p.confirmed ? `<button class="btn sm" data-pconf="${p.id}">Confirm</button>` : ''}<button class="btn sm" data-pact="${p.id}" data-on="${p.active ? 0 : 1}">${p.active ? 'Deactivate' : 'Activate'}</button></td></tr>`).join('') || '<tr><td colspan="6" class="muted">No people yet. Add each employee with their employee number. Deactivate (never delete) anyone who leaves: they cannot sign in, and their history stays.</td></tr>'}
+      ${loginCell(p)}
+      <td class="row" style="gap:6px">${!p.confirmed ? `<button class="btn sm" data-pconf="${p.id}">Confirm</button>` : ''}<button class="btn sm" data-pact="${p.id}" data-on="${p.active ? 0 : 1}">${p.active ? 'Deactivate' : 'Activate'}</button></td></tr>`).join('') || '<tr><td colspan="7" class="muted">No people yet. Add each employee with their employee number. Deactivate (never delete) anyone who leaves: they cannot sign in, and their history stays.</td></tr>'}
     </tbody></table></div></section>`;
   } else if (tab === 'holidays') {
     const hol = await q(sb.from('holidays').select('*').order('day', { ascending: false }));
@@ -1536,11 +1607,11 @@ route('/admin(?:/(people|checklists|machines|holidays|logins))?', async (tab) =>
     const depts = (await q(sb.from('departments').select('name').order('sort'))).map((d) => d.name);
     const ppl = await q(sb.from('people').select('name,employee_number,active'));
     const byNum = {}; ppl.forEach((x) => { if (x.employee_number) byNum[x.employee_number.toLowerCase()] = x; });
-    content = `<section class="card"><p class="small muted" style="margin-top:0">Create each login in Supabase (Authentication → Users → Add user) with the email <b>employee number@fuse.example.com</b> (for example 1042@fuse.example.com) and a password. It shows up here after the first sign-in. Add the same employee number on the People tab with the person's name; that name is recorded on everything they log. Set the role here (tablet logins can only use the tablet screens). To stop someone signing in, deactivate them on People.</p></section>
-    <section class="card flush"><div class="tablewrap"><table><thead><tr><th>Login</th><th>Display name</th><th>Role</th><th>Supervisor departments</th><th></th></tr></thead><tbody>
-    ${profs.map((p) => `<tr><td class="small">${p.user_id === session.user.id ? esc(session.user.email) + ' (you)' : '<b>' + esc(p.login_id || '—') + '</b>'}${p.user_id === session.user.id ? '' : ''}</td>
+    content = `<section class="card"><p class="small muted" style="margin-top:0">Add people and their logins on the <a href="#/admin/people">People</a> tab (Create login / Reset password). Change a login's role and a supervisor's departments here. Tablet logins can only use the tablet screens. To stop someone signing in, deactivate them on People.</p></section>
+    <section class="card flush"><div class="tablewrap"><table id="ltab"><thead><tr><th>Login</th><th>Name</th><th>Role</th><th data-nosort>Supervisor departments</th><th data-nosort></th></tr></thead><tbody>
+    ${profs.map((p) => `<tr><td class="small" data-sv="${esc(p.login_id || '')}">${p.user_id === session.user.id ? esc(session.user.email) + ' (you)' : '<b>' + esc(p.login_id || '—') + '</b>'}${p.user_id === session.user.id ? '' : ''}</td>
       <td>${esc((byNum[String(p.login_id || '').toLowerCase()] || {}).name || '— no matching employee number in People —')}<input type="hidden" data-pname="${p.user_id}" value="${esc(p.display_name)}"></td>
-      <td><select data-prole="${p.user_id}" aria-label="Role">${['tablet', 'supervisor', 'admin'].map((r) => `<option ${r === p.role ? 'selected' : ''}>${r}</option>`).join('')}</select></td>
+      <td data-sv="${esc(p.role)}"><select data-prole="${p.user_id}" aria-label="Role">${['tablet', 'supervisor', 'admin'].map((r) => `<option ${r === p.role ? 'selected' : ''}>${r}</option>`).join('')}</select></td>
       <td>${p.role === 'supervisor' ? `<div class="row" style="gap:4px 12px;flex-wrap:wrap;max-width:420px">${depts.map((d) => `<label class="small" style="display:inline-flex;gap:4px;align-items:center;font-weight:400"><input type="checkbox" data-pdep="${p.user_id}" value="${esc(d)}" ${(p.departments || []).includes(d) ? 'checked' : ''}>${esc(d)}</label>`).join('')}
         <label class="small" style="display:inline-flex;gap:4px;align-items:center;font-weight:600"><input type="checkbox" data-pmaint="${p.user_id}" ${p.maintenance_all ? 'checked' : ''}>All maintenance checks (plant-wide)</label></div>` : '<span class="muted small">—</span>'}</td>
       <td><button class="btn sm" data-psave="${p.user_id}">Save</button></td></tr>`).join('')}</tbody></table></div></section>`;
@@ -1551,8 +1622,32 @@ route('/admin(?:/(people|checklists|machines|holidays|logins))?', async (tab) =>
   if (tab === 'people') {
     $('#pf').addEventListener('submit', (e) => {
       e.preventDefault(); const f = formData(e.target);
-      busy($('button', e.target), async () => { await q(sb.from('people').insert({ employee_number: f.employee_number.trim(), name: f.name, department: f.department || null, role_label: f.role_label || 'Operator', confirmed: true })); toast('Added'); render(); });
+      if (f.login_role && String(f.password || '').length < 6) { toast('Give a starting password of at least 6 characters, or pick No login.', true); return; }
+      busy($('button[type=submit]', e.target), async () => {
+        const num = f.employee_number.trim();
+        await q(sb.from('people').insert({ employee_number: num, name: f.name, department: f.department || null, role_label: f.role_label || 'Operator', confirmed: true }));
+        if (f.login_role) {
+          try {
+            const r = await manageLogin({ action: 'create', employee_number: num, password: f.password, role: f.login_role, name: f.name });
+            toast(r.existed ? `Added. ${num} already had a login, so its password and role were updated.` : `Added with a ${f.login_role} login. They sign in as ${num}.`);
+          } catch (err) { toast('Person added, but the login was not created: ' + errMsg(err), true); }
+        } else toast('Added');
+        render();
+      });
     });
+    makeSortable($('#ptab'), 'people');
+    $$('[data-ltog]').forEach((b) => b.addEventListener('click', () => {
+      const f = $(`[data-lform="${b.dataset.ltog}"]`); f.hidden = !f.hidden; if (!f.hidden) $('input[name=password]', f).focus();
+    }));
+    $$('[data-lform]').forEach((form) => form.addEventListener('submit', (e) => {
+      e.preventDefault(); const f = formData(form);
+      busy($('button[type=submit]', form), async () => {
+        const act = form.dataset.act, num = form.dataset.num;
+        const r = await manageLogin({ action: act, employee_number: num, password: f.password, role: f.role, name: form.dataset.name });
+        toast(act === 'reset' ? `Password changed for ${num}.` : r.existed ? `${num} already had a login. Its password and role were updated.` : `Login created. They sign in as ${num}.`);
+        render();
+      });
+    }));
     $$('[data-pdept]').forEach((s) => s.addEventListener('change', async () => { try { await q(sb.from('people').update({ department: s.value || null }).eq('id', s.dataset.pdept)); toast('Saved'); } catch (e) { toast(errMsg(e), true); } }));
     $$('[data-pnum]').forEach((i) => i.addEventListener('change', async () => { try { await q(sb.from('people').update({ employee_number: i.value.trim() || null }).eq('id', i.dataset.pnum)); toast('Saved'); } catch (e) { toast(errMsg(e), true); } }));
     $$('[data-pconf]').forEach((b) => b.addEventListener('click', () => busy(b, async () => { await q(sb.from('people').update({ confirmed: true }).eq('id', b.dataset.pconf)); render(); })));
@@ -1566,6 +1661,7 @@ route('/admin(?:/(people|checklists|machines|holidays|logins))?', async (tab) =>
     $$('[data-hdel]').forEach((b) => b.addEventListener('click', () => busy(b, async () => { await q(sb.from('holidays').delete().eq('day', b.dataset.hdel)); render(); })));
   }
   if (tab === 'logins') {
+    makeSortable($('#ltab'), 'logins');
     $$('[data-psave]').forEach((b) => b.addEventListener('click', () => busy(b, async () => {
       const uid = b.dataset.psave;
       const upd = { role: $(`[data-prole="${uid}"]`).value, display_name: $(`[data-pname="${uid}"]`).value.trim() };
