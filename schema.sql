@@ -543,6 +543,9 @@ create policy "create own" on public.profiles for insert to authenticated
   with check (user_id = auth.uid() and role = 'tablet');
 create policy "admin update" on public.profiles for update to authenticated
   using (public.is_admin()) with check (public.is_admin());
+drop policy if exists "admin insert" on public.profiles;
+create policy "admin insert" on public.profiles for insert to authenticated
+  with check (public.is_admin());
 
 -- Records: add-only. No update or delete policies exist for these tables.
 create policy "add" on public.inspections      for insert to authenticated with check (true);
