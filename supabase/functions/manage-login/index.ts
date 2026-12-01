@@ -20,8 +20,13 @@ const cors = {
 const reply = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...cors, 'Content-Type': 'application/json' } });
 
-const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, {
-  auth: { autoRefreshToken: false, persistSession: false },
+const URL_ = Deno.env.get('SUPABASE_URL')!;
+const noSession = { autoRefreshToken: false, persistSession: false };
+// Service client: used only for the Auth admin API (create user, set password, list users).
+const admin = createClient(URL_, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: noSession });
+// Everything in the database is done as the calling admin, so the normal table rules apply.
+const asCaller = (token: string) => createClient(URL_, Deno.env.get('SUPABASE_ANON_KEY')!, {
+  auth: noSession, global: { headers: { Authorization: `Bearer ${token}` } },
 });
 
 async function allUsers() {
@@ -41,17 +46,19 @@ Deno.serve(async (req) => {
   try {
     // Who is calling? Must be a signed-in admin.
     const token = (req.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-    const { data: who, error: whoErr } = await admin.auth.getUser(token);
-    if (whoErr || !who?.user) return reply({ error: 'Please sign in again.' }, 401);
-    const { data: me } = await admin.from('profiles').select('role').eq('user_id', who.user.id).maybeSingle();
-    if (!me || me.role !== 'admin') return reply({ error: 'Only admins can manage logins.' }, 403);
+    if (!token) return reply({ error: 'Please sign in again.' }, 401);
+    const db = asCaller(token);
+    const { data: isAdmin, error: roleErr } = await db.rpc('is_admin');
+    if (roleErr) return reply({ error: 'Could not check your login: ' + roleErr.message }, 401);
+    if (isAdmin !== true) return reply({ error: 'Only admins can manage logins.' }, 403);
 
     const body = await req.json().catch(() => ({}));
     const action = String(body.action || '');
 
     if (action === 'list') {
       const users = await allUsers();
-      const { data: profs } = await admin.from('profiles').select('user_id,role');
+      const { data: profs, error: pErr } = await db.from('profiles').select('user_id,role');
+      if (pErr) throw pErr;
       const roleOf = new Map((profs || []).map((p) => [p.user_id, p.role]));
       return reply({ logins: users.map((u) => ({ login_id: loginOf(u.email), role: roleOf.get(u.id) || null, has_profile: roleOf.has(u.id) })) });
     }
@@ -83,12 +90,13 @@ Deno.serve(async (req) => {
         uid = data.user.id;
       }
       // Give it a profile now, so the role applies from the first sign-in.
-      const { data: prof } = await admin.from('profiles').select('user_id').eq('user_id', uid).maybeSingle();
+      const { data: prof, error: pErr } = await db.from('profiles').select('user_id').eq('user_id', uid).maybeSingle();
+      if (pErr) throw pErr;
       if (prof) {
-        const { error } = await admin.from('profiles').update({ role, login_id: num }).eq('user_id', uid);
+        const { error } = await db.from('profiles').update({ role, login_id: num }).eq('user_id', uid);
         if (error) throw error;
       } else {
-        const { error } = await admin.from('profiles').insert({ user_id: uid, role, login_id: num, display_name: String(body.name || '') });
+        const { error } = await db.from('profiles').insert({ user_id: uid, role, login_id: num, display_name: String(body.name || '') });
         if (error) throw error;
       }
       return reply({ ok: true, existed: !!existing });

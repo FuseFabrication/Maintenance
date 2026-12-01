@@ -1585,13 +1585,13 @@ route('/admin(?:/(people|checklists|machines|holidays|logins))?', async (tab) =>
       <label>Login<select name="login_role"><option value="">No login</option>${['tablet', 'supervisor', 'admin'].map((r) => `<option ${r === 'tablet' ? 'selected' : ''} value="${r}">${r}</option>`).join('')}</select></label>
       <label>Starting password<input name="password" type="text" minlength="6" autocomplete="off" placeholder="At least 6 characters" style="max-width:200px"></label>
       <button class="btn primary" type="submit">Add</button></div>
-      <p class="small muted" style="margin:0">They sign in with their employee number and this password. <b>tablet</b> logins only see the floor screens; <b>supervisor</b> and <b>admin</b> also get the office screens (set a supervisor's departments on the Logins tab).</p>`
+      <p class="small muted" style="margin:0">To edit someone, change their employee #, name, department or job title right in the table below; it saves when you click away. They sign in with their employee number and this password. <b>tablet</b> logins only see the floor screens; <b>supervisor</b> and <b>admin</b> also get the office screens (set a supervisor's departments on the Logins tab).</p>`
         : `<div class="row"><button class="btn primary" type="submit">Add</button></div><p class="err" style="margin:0">Logins can't be created from here right now: ${esc(loginErr)}</p>`}
       </form></section>
     <section class="card flush"><div class="tablewrap"><table id="ptab"><thead><tr><th>Employee #</th><th>Name</th><th>Department</th><th>Job title</th><th>Status</th><th>Login</th><th data-nosort></th></tr></thead><tbody>
-    ${people.map((p) => `<tr><td data-sv="${esc(p.employee_number || '')}"><input data-pnum="${p.id}" value="${esc(p.employee_number || '')}" aria-label="Employee number for ${esc(p.name)}" style="max-width:110px"></td><td style="font-weight:600">${esc(p.name)}</td>
+    ${people.map((p) => `<tr><td data-sv="${esc(p.employee_number || '')}"><input data-pnum="${p.id}" value="${esc(p.employee_number || '')}" aria-label="Employee number for ${esc(p.name)}" style="max-width:110px"></td><td data-sv="${esc(p.name)}"><input data-pnm="${p.id}" value="${esc(p.name)}" required aria-label="Name for ${esc(p.name)}" style="font-weight:600;min-width:180px"></td>
       <td data-sv="${esc(p.department || '')}"><select data-pdept="${p.id}" aria-label="Department for ${esc(p.name)}"><option value="">—</option>${core.depts.map((d) => `<option ${d === p.department ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select></td>
-      <td>${esc(p.role_label)}</td>
+      <td data-sv="${esc(p.role_label || '')}"><input data-prl="${p.id}" value="${esc(p.role_label || '')}" aria-label="Job title for ${esc(p.name)}" style="max-width:140px"></td>
       <td>${!p.confirmed ? chip('Added on a tablet – confirm', 'c-acc') : p.active ? chip('Active', 'c-ok') : chip('Inactive', 'c-grey')}</td>
       ${loginCell(p)}
       <td class="row" style="gap:6px">${!p.confirmed ? `<button class="btn sm" data-pconf="${p.id}">Confirm</button>` : ''}<button class="btn sm" data-pact="${p.id}" data-on="${p.active ? 0 : 1}">${p.active ? 'Deactivate' : 'Activate'}</button></td></tr>`).join('') || '<tr><td colspan="7" class="muted">No people yet. Add each employee with their employee number. Deactivate (never delete) anyone who leaves: they cannot sign in, and their history stays.</td></tr>'}
@@ -1648,8 +1648,13 @@ route('/admin(?:/(people|checklists|machines|holidays|logins))?', async (tab) =>
         render();
       });
     }));
-    $$('[data-pdept]').forEach((s) => s.addEventListener('change', async () => { try { await q(sb.from('people').update({ department: s.value || null }).eq('id', s.dataset.pdept)); toast('Saved'); } catch (e) { toast(errMsg(e), true); } }));
-    $$('[data-pnum]').forEach((i) => i.addEventListener('change', async () => { try { await q(sb.from('people').update({ employee_number: i.value.trim() || null }).eq('id', i.dataset.pnum)); toast('Saved'); } catch (e) { toast(errMsg(e), true); } }));
+    $$('[data-pdept]').forEach((s) => s.addEventListener('change', async () => { try { await q(sb.from('people').update({ department: s.value || null }).eq('id', s.dataset.pdept)); s.closest('td').dataset.sv = s.value; toast('Saved'); } catch (e) { toast(errMsg(e), true); } }));
+    $$('[data-pnm]').forEach((i) => i.addEventListener('change', async () => {
+      if (!i.value.trim()) { toast('Name can\'t be blank.', true); i.value = i.closest('td').dataset.sv; return; }
+      try { await q(sb.from('people').update({ name: i.value.trim() }).eq('id', i.dataset.pnm)); i.closest('td').dataset.sv = i.value.trim(); toast('Saved'); } catch (e) { toast(errMsg(e), true); }
+    }));
+    $$('[data-prl]').forEach((i) => i.addEventListener('change', async () => { try { await q(sb.from('people').update({ role_label: i.value.trim() || 'Operator' }).eq('id', i.dataset.prl)); i.closest('td').dataset.sv = i.value.trim(); toast('Saved'); } catch (e) { toast(errMsg(e), true); } }));
+    $$('[data-pnum]').forEach((i) => i.addEventListener('change', async () => { try { await q(sb.from('people').update({ employee_number: i.value.trim() || null }).eq('id', i.dataset.pnum)); i.closest('td').dataset.sv = i.value.trim(); toast('Saved'); } catch (e) { toast(errMsg(e), true); } }));
     $$('[data-pconf]').forEach((b) => b.addEventListener('click', () => busy(b, async () => { await q(sb.from('people').update({ confirmed: true }).eq('id', b.dataset.pconf)); render(); })));
     $$('[data-pact]').forEach((b) => b.addEventListener('click', () => busy(b, async () => { await q(sb.from('people').update({ active: b.dataset.on === '1', confirmed: true }).eq('id', b.dataset.pact)); render(); })));
   }
