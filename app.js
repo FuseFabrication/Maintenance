@@ -324,8 +324,7 @@ function officeShell(active, body, badge) {
     ['/dash', 'Dashboard'], ['/machines', 'Machines'], ['/departments', 'Departments'],
     ['/exceptions', 'Exceptions'], ['/map', 'Shop floor map'], ['/floor', 'Tablet check-in'],
   ];
-  if (isAdmin()) nav.push(['/reports', 'Reports']);
-  else if (isSup()) nav.push(['/reports/checks', 'Reports']);
+  if (isSup()) nav.push(['/reports', 'Reports']);
   if (isAdmin()) nav.push(['/manual-pages', 'Manual pages']);
   if (isAdmin()) nav.push(['/outside', 'Outside inspections']);
   if (isAdmin()) nav.push(['/admin', 'Admin']);
@@ -1170,7 +1169,7 @@ route('/manual-pages', async () => {
 }, { admin: true });
 
 // ---------------------------------------------------------------- reports
-route('/reports', async () => {
+route('/reports/completed', async () => {
   app.innerHTML = officeShell('/reports', '<div class="loading">Loading…</div>');
   await loadCore();
   const qs = query();
@@ -1197,7 +1196,7 @@ route('/reports', async () => {
   const body = `
   <div class="head"><div><h1>Reports</h1><p class="muted" style="margin:4px 0 0">Every completed check: what was done, when, and by whom. Skipped and missed checks are on the Exceptions page.</p></div>
     <div class="row"><button class="btn" type="button" id="csv">Export CSV (Excel)</button><button class="btn primary" type="button" id="pdf">Print / Save PDF</button></div></div>
-  ${reportTabs('')}
+  ${reportTabs('completed')}
   <section class="grid g4">
     <div class="card tile"><span class="small muted">Checks completed</span><span class="n">${rows.length}</span><span class="small muted">${fmtShort(f.from)} to ${fmtShort(f.to)}</span></div>
     <div class="card tile"><span class="small muted">Machines covered</span><span class="n">${machines}</span></div>
@@ -1224,7 +1223,7 @@ route('/reports', async () => {
   </tbody></table></div></section>`;
   app.innerHTML = officeShell('/reports', body);
   $$('#rf select, #rf input').forEach((s) => s.addEventListener('change', () => {
-    location.hash = '#/reports?' + new URLSearchParams(formData($('#rf')));
+    location.hash = '#/reports/completed?' + new URLSearchParams(formData($('#rf')));
   }));
   $('#pdf').addEventListener('click', () => printReport('Completed Maintenance Checks', `${fmtDate(f.from)} to ${fmtDate(f.to)}${f.dept ? ' · ' + f.dept : ''}${f.freq ? ' · ' + FREQ[f.freq] : ''}`,
     `<div class="tiles"><div class="tile">Checks completed<b>${rows.length}</b></div><div class="tile">Machines<b>${machines}</b></div><div class="tile">With a failed item<b>${fails}</b></div><div class="tile">People<b>${Object.keys(people).length}</b></div></div>`
@@ -1256,7 +1255,7 @@ function loadExcel() {
 }
 
 route('/reports/checks', async () => {
-  const shellKey = isAdmin() ? '/reports' : '/reports/checks';
+  const shellKey = '/reports';
   app.innerHTML = officeShell(shellKey, '<div class="loading">Loading…</div>');
   await loadCore();
   const qs = query();
@@ -1289,6 +1288,7 @@ route('/reports/checks', async () => {
     location.hash = '#/reports/checks?' + new URLSearchParams(d);
   }));
   if (!ids.length) {
+    if (pendingPrintWin) { pendingPrintWin.close(); pendingPrintWin = null; }
     app.innerHTML = officeShell(shellKey, `${head('')}${form}<section class="card"><p class="muted" style="margin:0">${f.by === 'asset' ? 'Pick a machine' : core.depts.length ? 'Pick a department' : 'No departments are assigned to your login yet. Ask an admin to set them on Admin › Logins.'} to build the report.</p></section>`);
     wire();
     return;
@@ -1419,17 +1419,132 @@ route('/reports/checks', async () => {
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     } catch (err) { toast(errMsg(err), true); } finally { btn.disabled = false; btn.textContent = 'Download Excel (.xlsx)'; }
   });
+  // Sent here by "Build report" on the Reports home: start the download or PDF straight away.
+  const go = qs.get('go');
+  if (go) {
+    qs.delete('go'); history.replaceState(null, '', '#/reports/checks?' + qs);
+    if (go === 'xlsx') $('#xlsx').click();
+    else if (go === 'pdf') $('#pdf').click();
+  }
+}, { sup: true });
+
+// ---------------------------------------------------------------- reports home (dashboard + report builder)
+// Supervisors and admins. Supervisors see numbers for their own departments only (loadCore scopes them).
+function rangeFor(key, today) {
+  const d = ymdDate(today);
+  const iso = (x) => x.toLocaleDateString('en-CA');
+  const y = d.getFullYear(), m = d.getMonth();
+  const monday = new Date(d); monday.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+  if (key === 'this_week') return [iso(monday), today];
+  if (key === 'last_week') { const s = new Date(monday); s.setDate(s.getDate() - 7); const e = new Date(monday); e.setDate(e.getDate() - 1); return [iso(s), iso(e)]; }
+  if (key === 'this_month') return [iso(new Date(y, m, 1)), today];
+  if (key === 'last_month') return [iso(new Date(y, m - 1, 1)), iso(new Date(y, m, 0))];
+  if (key === 'this_quarter') return [iso(new Date(y, m - (m % 3), 1)), today];
+  if (key === 'ytd') return [iso(new Date(y, 0, 1)), today];
+  return null;
+}
+const RANGES = [['this_week', 'This week'], ['last_week', 'Last week'], ['this_month', 'This month'], ['last_month', 'Last month'], ['this_quarter', 'This quarter'], ['ytd', 'Year to date'], ['custom', 'Custom…']];
+
+route('/reports', async () => {
+  app.innerHTML = officeShell('/reports', '<div class="loading">Loading…</div>');
+  await loadCore();
+  const admin = isAdmin();
+  const today = shopToday();
+  const from30 = addDays(today, -30);
+  const [ins, sks, exc] = await Promise.all([
+    q(sb.from('inspections').select('asset_id,checklist_id,period_start,result,performed_at').gte('performed_at', from30 + 'T00:00:00Z').limit(20000)),
+    q(sb.from('skips').select('asset_id,checklist_id,period_start,reason').gte('period_start', from30).limit(20000)),
+    q(sb.from('v_exceptions').select('kind,asset_id,checklist_id,period_start,review_status').gte('period_start', from30).lte('period_start', today).limit(20000)),
+  ]);
+  const mine = (r) => !!core.assetById[r.asset_id] && canSee(r.asset_id, r.checklist_id);
+  const insM = ins.filter(mine), sksM = sks.filter(mine), excM = exc.filter(mine);
+  const done = new Set(insM.filter((r) => r.period_start >= from30).map((r) => r.checklist_id + r.period_start));
+  const skipped = new Set(sksM.filter((r) => !['machine_down', 'not_in_use'].includes(r.reason)).map((r) => r.checklist_id + r.period_start).filter((k) => !done.has(k)));
+  const missed = excM.filter((r) => r.kind === 'missed');
+  const missedKeys = new Set(missed.map((r) => r.checklist_id + r.period_start).filter((k) => !done.has(k) && !skipped.has(k)));
+  const onTime = pct(done.size, done.size + skipped.size + missedKeys.size);
+  const failed = excM.filter((r) => r.kind === 'failed');
+  const tile = (l, n, s, cls) => `<div class="card tile"><span class="small muted">${l}</span><span class="n ${cls || ''}">${n}</span><span class="small muted">${s}</span></div>`;
+
+  const cards = [
+    ['checks', 'Machine / department history', 'Every check for one machine or a whole department over a time frame, split by interval: done, failed, skipped, missed and due. Includes every question and answer.', 'Supervisors & admins', true],
+    ['completed', 'Completed checks', 'Flat list of every completed check with who did it, result and notes. Filter by department, machine, interval or group.', 'Admins'],
+    ['compliance', 'Compliance summary', 'Completion % per checklist: periods done vs skipped vs missed. Excused skips (machine down, not in use) don\'t count against you.', 'Admins'],
+    ['safety', 'Safety equipment log', 'Monthly and annual tests for exit lights and eyewash stations, laid out by month for OSHA / NFPA records.', 'Admins'],
+    ['vehicles', 'Vehicles', 'Miles driven, pre-trips done, oil and tire service and plate renewals for every vehicle and trailer.', 'Admins'],
+    ['repairs', 'Repairs & downtime', 'Problems reported, repairs logged and how long each machine was down or limited.', 'Admins'],
+  ].filter((c) => admin || c[3] !== 'Admins');
+  const card = ([k, t, d, who, hl]) => `<div class="card" style="display:flex;flex-direction:column;gap:10px;${hl ? 'border:2px solid var(--ink)' : ''}">
+    <div class="row" style="justify-content:space-between;align-items:flex-start;flex-wrap:nowrap"><h2 style="margin:0;font-size:18px">${t}</h2>${chip(who, who === 'Admins' ? 'c-grey' : 'c-ok')}</div>
+    <p class="small muted" style="margin:0;flex:1">${d}</p>
+    <div class="row" style="justify-content:space-between"><span class="tiny muted">Excel · PDF</span><a class="btn sm ${hl ? 'primary' : ''}" href="#/reports/${k}">Open</a></div></div>`;
+  const pill = (attr, val, label, on) => `<button type="button" class="pill" ${attr}="${val}" aria-pressed="${on}">${label}</button>`;
+  const assetList = [...core.assets].sort((x, y) => (x.id < y.id ? -1 : 1));
+  const st = { range: 'last_month', by: 'dept', fmt: 'xlsx' };
+
+  app.innerHTML = officeShell('/reports', `
+  <div class="head"><div><h1>Reports</h1><p class="muted" style="margin:4px 0 0">${admin ? 'All departments' : 'Your departments: ' + esc(scopeDepts().join(', ') || 'none assigned')} · last 30 days at a glance</p></div></div>
+  ${reportTabs('')}
+  <section class="grid g4">
+    ${tile('Checks done', insM.length.toLocaleString(), `${fmtShort(from30)} to ${fmtShort(today)}`)}
+    ${tile('On time', pctTxt(onTime), 'of check periods', pctCls(onTime))}
+    ${tile('Failed items', failed.length, `${failed.filter((r) => r.review_status === 'needs_review').length} not reviewed`, failed.length ? 't-bad' : '')}
+    ${tile('Missed', missedKeys.size, `${missed.filter((r) => r.review_status === 'needs_review').length} not reviewed`, missedKeys.size ? 't-warn' : '')}
+  </section>
+  <section class="card" style="display:flex;flex-direction:column;gap:16px">
+    <div><h2 style="margin:0">Build a report</h2><p class="small muted" style="margin:4px 0 0">Pick a time frame and what to report on. Every check is split into its interval (daily, weekly, monthly…), with every question and answer.</p></div>
+    <div><div class="small" style="font-weight:600;margin-bottom:6px">Time frame</div>
+      <div class="row">${RANGES.map(([k, t]) => pill('data-range', k, t, k === st.range)).join('')}</div>
+      <div class="row" id="custom" hidden style="margin-top:8px"><label>From<input type="date" id="bfrom" max="${today}"></label><label>To<input type="date" id="bto" max="${today}"></label></div>
+      <div class="tiny muted" id="rangeTxt" style="margin-top:6px"></div></div>
+    <div class="row" style="align-items:flex-end;gap:16px">
+      <div><div class="small" style="font-weight:600;margin-bottom:6px">Report on</div><div class="row">${pill('data-by', 'dept', 'Department', true)}${pill('data-by', 'asset', 'One machine', false)}</div></div>
+      <label id="deptWrap">Department<select id="bdept">${core.depts.map((d) => `<option value="${esc(d)}">${esc(d)}</option>`).join('')}</select></label>
+      <label id="assetWrap" hidden>Machine<select id="basset">${assetList.map((a) => `<option value="${esc(a.id)}">${esc(a.id + ' · ' + a.name)}${a.status === 'retired' ? ' (inactive)' : ''}</option>`).join('')}</select></label>
+      <div><div class="small" style="font-weight:600;margin-bottom:6px">Format</div><div class="row">${pill('data-fmt', 'xlsx', 'Excel (.xlsx)', true)}${pill('data-fmt', 'pdf', 'PDF', false)}${pill('data-fmt', 'screen', 'View on screen', false)}</div></div>
+      <button class="btn primary" type="button" id="build" style="margin-left:auto">Build report</button>
+    </div>
+  </section>
+  <h2 style="margin:8px 0 0">${admin ? 'All reports' : 'Your reports'}</h2>
+  <section class="grid ${admin ? 'g3' : 'g2'}">${cards.map(card).join('')}</section>`);
+
+  const range = () => (st.range === 'custom' ? [$('#bfrom').value, $('#bto').value] : rangeFor(st.range, today));
+  const showRange = () => { const [a, b] = range(); $('#rangeTxt').textContent = a && b ? `${fmtDate(a)} – ${fmtDate(b)}` : 'Pick the start and end dates'; };
+  const press = (attr, val) => $$(`[${attr}]`).forEach((b) => b.setAttribute('aria-pressed', String(b.getAttribute(attr) === val)));
+  $$('[data-range]').forEach((b) => b.addEventListener('click', () => { st.range = b.dataset.range; press('data-range', st.range); $('#custom').hidden = st.range !== 'custom'; showRange(); }));
+  $$('[data-by]').forEach((b) => b.addEventListener('click', () => { st.by = b.dataset.by; press('data-by', st.by); $('#deptWrap').hidden = st.by !== 'dept'; $('#assetWrap').hidden = st.by !== 'asset'; }));
+  $$('[data-fmt]').forEach((b) => b.addEventListener('click', () => { st.fmt = b.dataset.fmt; press('data-fmt', st.fmt); }));
+  ['#bfrom', '#bto'].forEach((s) => $(s).addEventListener('change', showRange));
+  showRange();
+  $('#build').addEventListener('click', () => {
+    let [a, b] = range();
+    if (!a || !b) { toast('Pick the start and end dates', true); return; }
+    if (a > b) [a, b] = [b, a];
+    const p = { from: a, to: b, by: st.by, detail: 'full' };
+    if (st.by === 'dept') { if (!$('#bdept').value) { toast('Pick a department', true); return; } p.dept = $('#bdept').value; }
+    else p.asset = $('#basset').value;
+    if (st.fmt !== 'screen') p.go = st.fmt;
+    // Open the PDF window now, while the click still counts, so pop-up blockers allow it.
+    if (st.fmt === 'pdf') {
+      const w = window.open('', '_blank');
+      if (w) { w.document.write('<p style="font:16px Arial;padding:24px">Building the report…</p>'); pendingPrintWin = w; }
+    }
+    location.hash = '#/reports/checks?' + new URLSearchParams(p);
+  });
 }, { sup: true });
 
 // ---------------------------------------------------------------- report helpers (tabs, PDF print)
-const REPORT_TABS = [['', 'Completed checks'], ['checks', 'Machine / department history'], ['compliance', 'Compliance summary'], ['safety', 'Safety equipment log'], ['vehicles', 'Vehicles'], ['repairs', 'Repairs & downtime']];
+const REPORT_TABS = [['', 'Overview'], ['completed', 'Completed checks'], ['checks', 'Machine / department history'], ['compliance', 'Compliance summary'], ['safety', 'Safety equipment log'], ['vehicles', 'Vehicles'], ['repairs', 'Repairs & downtime']];
 function reportTabs(active) {
-  const tabs = isAdmin() ? REPORT_TABS : REPORT_TABS.filter(([k]) => k === 'checks');
+  const tabs = isAdmin() ? REPORT_TABS : REPORT_TABS.filter(([k]) => k === '' || k === 'checks');
   return `<div class="row" role="tablist">${tabs.map(([k, t]) => `<a role="tab" aria-selected="${k === active}" class="pill" aria-pressed="${k === active}" href="#/reports${k ? '/' + k : ''}" style="display:inline-flex;align-items:center">${t}</a>`).join('')}</div>`;
 }
 // Opens a clean printable copy of a report; the browser's print dialog saves it as PDF.
+let pendingPrintWin = null; // opened by the Reports home "Build report" button so pop-up blockers allow it
 function printReport(title, sub, sectionsHtml) {
-  const w = window.open('', '_blank');
+  const w = pendingPrintWin && !pendingPrintWin.closed ? pendingPrintWin : window.open('', '_blank');
+  pendingPrintWin = null;
+  if (w) w.document.open();
   if (!w) { toast('Allow pop-ups for this site to print or save the PDF', true); return; }
   const by = profile && profile.display_name ? profile.display_name : '';
   w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title>
