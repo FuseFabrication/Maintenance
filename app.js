@@ -1876,11 +1876,12 @@ route('/reports/repairs', async () => {
 }, { admin: true });
 
 // ---------------------------------------------------------------- admin
-route('/admin(?:/(people|checklists|machines|holidays|logins))?', async (tab) => {
+route('/admin(?:/(people|checklists|machines|holidays|logins|departments))?', async (tab) => {
   tab = tab || 'checklists';
   app.innerHTML = officeShell('/admin', '<div class="loading">Loading…</div>');
   await loadCore();
-  const tabs = [['checklists', 'Checklists'], ['machines', 'Machines'], ['people', 'People'], ['holidays', 'Holidays']].concat(isAdmin() ? [['logins', 'Logins']] : []);
+  const tabs = [['checklists', 'Checklists'], ['machines', 'Machines'], ['people', 'People'], ['holidays', 'Holidays']].concat(isAdmin() ? [['departments', 'Departments'], ['logins', 'Logins']] : []);
+  if (tab === 'departments' && !isAdmin()) tab = 'checklists';
   let content = '';
   if (tab === 'checklists') {
     const cls = await q(sb.from('checklists').select('*, checklist_items(count)').order('asset_id'));
@@ -1939,6 +1940,26 @@ route('/admin(?:/(people|checklists|machines|holidays|logins))?', async (tab) =>
       <form id="hf" class="row" style="align-items:flex-end"><label>Date<input type="date" name="day" required></label><label style="flex:1 1 220px">Name<input name="name" required placeholder="e.g. Thanksgiving"></label><button class="btn primary" type="submit">Add</button></form></section>
     <section class="card flush"><div class="tablewrap"><table><thead><tr><th>Date</th><th>Holiday</th><th></th></tr></thead><tbody>
     ${hol.map((h) => `<tr><td>${fmtDate(h.day)}</td><td>${esc(h.name)}</td><td><button class="btn sm danger" data-hdel="${h.day}">Remove</button></td></tr>`).join('') || '<tr><td colspan="3" class="muted">None yet.</td></tr>'}</tbody></table></div></section>`;
+  } else if (tab === 'departments') {
+    const [drows, dppl, dprofs] = await Promise.all([
+      q(sb.from('departments').select('*').order('sort').order('name')),
+      q(sb.from('people').select('department,active')),
+      q(sb.from('profiles').select('departments,role')),
+    ]);
+    const cnt = (d) => ({
+      own: core.assets.filter((a) => a.department === d).length,
+      shared: core.assets.filter((a) => a.shared.includes(d)).length,
+      people: dppl.filter((x) => x.department === d).length,
+      sups: dprofs.filter((x) => (x.departments || []).includes(d)).length,
+    });
+    content = `<section class="card"><h2>Add a department</h2><p class="small muted">Departments show up in the machine, people and supervisor-login dropdowns. Lower order numbers list first. Renaming carries over to every machine, person and supervisor login that uses it.</p>
+      <form id="df" class="row" style="align-items:flex-end"><label style="flex:1 1 220px">Name<input name="name" required maxlength="60" placeholder="e.g. Shipping"></label><label style="width:110px">Order<input type="number" name="sort" step="1" value="${(drows.reduce((m, d) => Math.max(m, d.sort || 0), 0)) + 10}"></label><button class="btn primary" type="submit">Add</button></form></section>
+    <section class="card flush"><div class="tablewrap"><table id="dtab"><thead><tr><th>Name</th><th>Order</th><th>Machines (owner)</th><th>Also used by</th><th>People</th><th>Supervisors</th><th data-nosort></th></tr></thead><tbody>
+    ${drows.map((d) => { const c = cnt(d.name); return `<tr><td data-sv="${esc(d.name)}"><input data-dname="${esc(d.name)}" value="${esc(d.name)}" maxlength="60" aria-label="Department name" style="min-width:180px"></td>
+      <td data-sv="${d.sort}"><input type="number" step="1" data-dsort="${esc(d.name)}" value="${d.sort}" aria-label="Order" style="width:80px"></td>
+      <td data-sv="${c.own}">${c.own}</td><td data-sv="${c.shared}">${c.shared}</td><td data-sv="${c.people}">${c.people}</td><td data-sv="${c.sups}">${c.sups}</td>
+      <td class="row" style="gap:6px;flex-wrap:nowrap"><button class="btn sm" data-dsave="${esc(d.name)}">Save</button><button class="btn sm danger" data-ddel="${esc(d.name)}" data-inuse="${c.own + c.people}" data-shared="${c.shared}" data-sups="${c.sups}">Delete</button></td></tr>`; }).join('') || '<tr><td colspan="7" class="muted">None yet.</td></tr>'}
+    </tbody></table></div></section>`;
   } else if (tab === 'logins') {
     const profs = await q(sb.from('profiles').select('*').order('created_at'));
     const depts = (await q(sb.from('departments').select('name').order('sort'))).map((d) => d.name);
@@ -2001,6 +2022,46 @@ route('/admin(?:/(people|checklists|machines|holidays|logins))?', async (tab) =>
       busy($('button', e.target), async () => { await q(sb.from('holidays').upsert({ day: f.day, name: f.name })); toast('Added'); render(); });
     });
     $$('[data-hdel]').forEach((b) => b.addEventListener('click', () => busy(b, async () => { await q(sb.from('holidays').delete().eq('day', b.dataset.hdel)); render(); })));
+  }
+  if (tab === 'departments') {
+    makeSortable($('#dtab'), 'departments');
+    const clean = (v) => String(v || '').replace(/\s+/g, ' ').trim();
+    const taken = (n, except) => core.depts.some((d) => d.toLowerCase() === n.toLowerCase() && d !== except);
+    $('#df').addEventListener('submit', (e) => {
+      e.preventDefault(); const f = formData(e.target); const name = clean(f.name);
+      if (!name) return;
+      if (taken(name)) { toast(`There's already a department called ${name}.`, true); return; }
+      busy($('button', e.target), async () => { await q(sb.from('departments').insert({ name, sort: parseInt(f.sort, 10) || 0 })); toast('Added ' + name); render(); });
+    });
+    $$('[data-dsave]').forEach((b) => b.addEventListener('click', () => busy(b, async () => {
+      const old = b.dataset.dsave;
+      const name = clean($(`[data-dname="${CSS.escape(old)}"]`).value);
+      const sort = parseInt($(`[data-dsort="${CSS.escape(old)}"]`).value, 10) || 0;
+      if (!name) { toast('Name can\'t be blank.', true); return; }
+      if (name !== old && taken(name, old)) { toast(`There's already a department called ${name}.`, true); return; }
+      // Machines, shared machines and people follow the rename automatically (foreign keys cascade).
+      await q(sb.from('departments').update({ name, sort }).eq('name', old));
+      if (name !== old) {
+        // Supervisor logins keep their departments as a list, so update those by hand.
+        const profs = await q(sb.from('profiles').select('user_id,departments').contains('departments', [old]));
+        for (const p of profs) await q(sb.from('profiles').update({ departments: p.departments.map((d) => (d === old ? name : d)) }).eq('user_id', p.user_id));
+      }
+      toast('Saved'); render();
+    })));
+    $$('[data-ddel]').forEach((b) => b.addEventListener('click', () => {
+      const d = b.dataset.ddel;
+      if (+b.dataset.inuse) { toast(`${d} still owns machines or has people in it. Move them to another department first.`, true); return; }
+      const notes = [];
+      if (+b.dataset.shared) notes.push(`it will be removed from the "also used by" list of ${b.dataset.shared} machine(s)`);
+      if (+b.dataset.sups) notes.push(`it will be removed from ${b.dataset.sups} supervisor login(s)`);
+      if (!confirm(`Delete the ${d} department?${notes.length ? '\n\nAlso, ' + notes.join(' and ') + '.' : ''}\n\nPast check records are kept.`)) return;
+      busy(b, async () => {
+        const profs = await q(sb.from('profiles').select('user_id,departments').contains('departments', [d]));
+        for (const p of profs) await q(sb.from('profiles').update({ departments: p.departments.filter((x) => x !== d) }).eq('user_id', p.user_id));
+        await q(sb.from('departments').delete().eq('name', d));
+        toast('Deleted ' + d); render();
+      });
+    }));
   }
   if (tab === 'logins') {
     makeSortable($('#ltab'), 'logins');
