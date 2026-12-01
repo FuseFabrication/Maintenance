@@ -308,6 +308,7 @@ async function render() {
     const m = path.match(r.re);
     if (!m) continue;
     if (r.opts.admin && !isAdmin()) { app.innerHTML = officeShell('', '<div class="err">Only admins can open this page.</div>'); return; }
+    if (r.opts.sup && !isSup()) { app.innerHTML = officeShell('', '<div class="err">Only supervisors and admins can open this page.</div>'); return; }
     window.scrollTo(0, 0);
     try { await r.fn(...m.slice(1).map((x) => (x == null ? x : decodeURIComponent(x)))); }
     catch (e) { console.error(e); app.innerHTML = (isFloorRoute(path) ? floorShell('', '') : officeShell('', '')).replace('<!--BODY-->', `<div class="err">Something went wrong: ${esc(errMsg(e))}</div><a class="btn" href="#/">Start over</a>`); }
@@ -324,6 +325,7 @@ function officeShell(active, body, badge) {
     ['/exceptions', 'Exceptions'], ['/map', 'Shop floor map'], ['/floor', 'Tablet check-in'],
   ];
   if (isAdmin()) nav.push(['/reports', 'Reports']);
+  else if (isSup()) nav.push(['/reports/checks', 'Reports']);
   if (isAdmin()) nav.push(['/manual-pages', 'Manual pages']);
   if (isAdmin()) nav.push(['/outside', 'Outside inspections']);
   if (isAdmin()) nav.push(['/admin', 'Admin']);
@@ -1231,10 +1233,199 @@ route('/reports', async () => {
     ...rows.map((x) => [fmtTime(x.performed_at), x.asset_id, x.a.name || '', x.a.department || '', x.c.title || '', x.c.doc_id || '', x.revision ?? '', FREQ[x.frequency] || x.frequency, x.c.assigned_group || '', x.performed_by, x.period_start, x.result === 'fail' ? 'Failed item' : 'Pass', x.notes || ''])]));
 }, { admin: true });
 
+// ---------------------------------------------------------------- check history (one machine or one department, by interval)
+// Supervisors and admins. Supervisors only see their own departments and machines (loadCore scopes them).
+const ymdDate = (s) => { const [y, m, d] = String(s).slice(0, 10).split('-').map(Number); return new Date(y, m - 1, d); };
+const xlDate = (s) => { const [y, m, d] = String(s).slice(0, 10).split('-').map(Number); return new Date(Date.UTC(y, m - 1, d)); };
+const addDays = (s, n) => { const d = ymdDate(s); d.setDate(d.getDate() + n); return d.toLocaleDateString('en-CA'); };
+const shopDay = (ts) => (ts ? new Date(ts).toLocaleDateString('en-CA', { timeZone: TZ }) : '');
+const ansText = (x) => (x.response ? (x.response === 'no' ? 'No' : 'Yes') : x.value != null && x.value !== '' ? `${x.value}${x.unit ? ' ' + x.unit : ''}` : (x.answer === 'no' ? 'No' : 'Yes'));
+const CH_STATUS = { done: ['Done', 'c-ok', 'ok'], fail: ['Done – item failed', 'c-bad', 'bad'], skipped: ['Skipped', 'c-warn', 'warn'], excused: ['Skipped (excused)', 'c-grey', 'muted'], missed: ['Missed', 'c-bad', 'bad'], due: ['Due now', 'c-acc', 'warn'] };
+let excelLib = null;
+function loadExcel() {
+  if (window.ExcelJS) return Promise.resolve(window.ExcelJS);
+  if (excelLib) return excelLib;
+  excelLib = new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js';
+    s.onload = () => res(window.ExcelJS);
+    s.onerror = () => { excelLib = null; rej(new Error('Could not load the Excel library. Check the internet connection and try again.')); };
+    document.head.appendChild(s);
+  });
+  return excelLib;
+}
+
+route('/reports/checks', async () => {
+  const shellKey = isAdmin() ? '/reports' : '/reports/checks';
+  app.innerHTML = officeShell(shellKey, '<div class="loading">Loading…</div>');
+  await loadCore();
+  const qs = query();
+  const today = shopToday();
+  const monthStart = today.slice(0, 8) + '01';
+  const f = { from: qs.get('from') || monthStart, to: qs.get('to') || today, by: qs.get('by') || 'dept', dept: qs.get('dept') || '', asset: qs.get('asset') || '', detail: qs.get('detail') || 'full' };
+  if (f.from > f.to) [f.from, f.to] = [f.to, f.from];
+  if (f.by === 'dept' && !f.dept && !isAdmin() && core.depts.length) f.dept = core.depts[0];
+  const assetList = [...core.assets].sort((x, y) => (x.id < y.id ? -1 : 1));
+  const target = f.by === 'asset' ? (f.asset && core.assetById[f.asset] ? [core.assetById[f.asset]] : [])
+    : (f.dept ? core.assets.filter((a) => a.department === f.dept || a.shared.includes(f.dept)) : []);
+  const ids = target.map((a) => a.id);
+  const title = f.by === 'asset' ? (target[0] ? `${target[0].id} · ${target[0].name}` : '') : f.dept;
+  const sub = `${title} · ${f.from === f.to ? fmtDate(f.from) : `${fmtDate(f.from)} to ${fmtDate(f.to)}`}`;
+
+  const form = `<form id="rf" class="row" style="align-items:flex-end">
+    <label>From<input type="date" name="from" value="${f.from}" max="${today}"></label>
+    <label>To<input type="date" name="to" value="${f.to}" max="${today}"></label>
+    ${selOpt('by', [['dept', 'A whole department'], ['asset', 'One machine']], f.by, 'Report on')}
+    ${f.by === 'asset'
+      ? selOpt('asset', [['', 'Pick a machine…'], ...assetList.map((a) => [a.id, `${a.id} · ${a.name}${a.status === 'retired' ? ' (inactive)' : ''}`])], f.asset, 'Machine')
+      : selOpt('dept', [['', 'Pick a department…'], ...core.depts.map((d) => [d, d])], f.dept, 'Department')}
+    ${selOpt('detail', [['full', 'Every question and answer'], ['summary', 'Summary only']], f.detail, 'PDF detail')}
+  </form>`;
+  const head = (btns) => `<div class="head"><div><h1>Reports</h1><p class="muted" style="margin:4px 0 0">Check history for one machine or a whole department over a date range, split by interval: every check done, failed, skipped or missed.</p></div>${btns}</div>
+  ${reportTabs('checks')}`;
+  const wire = () => $$('#rf select, #rf input').forEach((s) => s.addEventListener('change', () => {
+    const d = formData($('#rf'));
+    if (d.by !== f.by) { delete d.asset; delete d.dept; }
+    location.hash = '#/reports/checks?' + new URLSearchParams(d);
+  }));
+  if (!ids.length) {
+    app.innerHTML = officeShell(shellKey, `${head('')}${form}<section class="card"><p class="muted" style="margin:0">${f.by === 'asset' ? 'Pick a machine' : core.depts.length ? 'Pick a department' : 'No departments are assigned to your login yet. Ask an admin to set them on Admin › Logins.'} to build the report.</p></section>`);
+    wire();
+    return;
+  }
+
+  // Pull a day either side and trim to shop-local dates afterwards.
+  const lo = addDays(f.from, -1) + 'T00:00:00Z', hi = addDays(f.to, 2) + 'T00:00:00Z';
+  const [cls, ins, sks, miss, corrs] = await Promise.all([
+    q(sb.from('checklists').select('id,asset_id,frequency,title,doc_id,revision,assigned_group,active').in('asset_id', ids)),
+    q(sb.from('inspections').select('id,checklist_id,asset_id,frequency,revision,period_start,performed_by,performed_at,result,answers,notes').in('asset_id', ids).gte('performed_at', lo).lt('performed_at', hi).order('performed_at').limit(20000)),
+    q(sb.from('skips').select('id,checklist_id,asset_id,frequency,period_start,reason,note,makeup,reported_by,created_at').in('asset_id', ids).gte('created_at', lo).lt('created_at', hi).limit(20000)),
+    q(sb.from('v_exceptions').select('checklist_id,asset_id,frequency,period_start,occurred_at,review_status,reviewed_by,review_note').eq('kind', 'missed').in('asset_id', ids).gte('period_start', addDays(f.from, -366)).lte('period_start', f.to).limit(20000)),
+    q(sb.from('corrections').select('target_type,target_id,reason,corrected_by,created_at').in('asset_id', ids).order('created_at').limit(20000)),
+  ]);
+  const clById = {}; cls.forEach((c) => { clById[c.id] = c; });
+  const inRange = (d) => d && d >= f.from && d <= f.to;
+  const rows = [];
+  const corrOf = (type, id) => corrs.filter((c) => c.target_type === type && c.target_id === id);
+  const corrTxt = (r) => (r.corr || []).map((c) => `Correction by ${c.corrected_by}, ${fmtTime(c.created_at)}: ${c.reason}`).join('\n');
+  const add = (r) => { if (canSee(r.asset_id, r.checklist_id)) rows.push({ ...r, a: core.assetById[r.asset_id] || {}, c: clById[r.checklist_id] || {} }); };
+  ins.forEach((x) => { const d = shopDay(x.performed_at); if (!inRange(d)) return;
+    const failed = (x.answers || []).filter((y) => y.answer === 'no');
+    add({ id: x.id, corr: corrOf('inspection', x.id), kind: x.result === 'fail' ? 'fail' : 'done', date: d, at: x.performed_at, checklist_id: x.checklist_id, asset_id: x.asset_id, freq: x.frequency, period: x.period_start, rev: x.revision, by: x.performed_by,
+      detail: [failed.map((y) => `Failed: ${y.prompt}${y.note ? ' – ' + y.note : ''}`).join('\n'), x.notes ? 'Notes: ' + x.notes : ''].filter(Boolean).join('\n'), answers: x.answers || [] }); });
+  sks.forEach((x) => { const d = shopDay(x.created_at); if (!inRange(d)) return;
+    add({ id: x.id, corr: corrOf('skip', x.id), kind: ['machine_down', 'not_in_use'].includes(x.reason) ? 'excused' : 'skipped', date: d, at: x.created_at, checklist_id: x.checklist_id, asset_id: x.asset_id, freq: x.frequency, period: x.period_start, by: x.reported_by,
+      detail: [SKIP_REASONS[x.reason] || x.reason, x.note, x.makeup ? 'Make-up: ' + x.makeup : ''].filter(Boolean).join(' · ') }); });
+  miss.forEach((x) => { const d = x.occurred_at ? shopDay(x.occurred_at) : x.period_start; if (!inRange(d)) return;
+    add({ kind: 'missed', date: d, at: x.occurred_at, checklist_id: x.checklist_id, asset_id: x.asset_id, freq: x.frequency, period: x.period_start, by: '',
+      detail: x.reviewed_by ? `Reviewed by ${x.reviewed_by}${x.review_note ? ': ' + x.review_note : ''}` : 'Not reviewed yet' }); });
+  if (f.to >= today) core.status.filter((s) => ids.includes(s.asset_id) && s.state === 'due' && s.asset_status !== 'retired')
+    .forEach((s) => add({ kind: 'due', date: today, at: null, checklist_id: s.checklist_id, asset_id: s.asset_id, freq: s.frequency, period: s.period_start, by: '', detail: s.due_by ? 'Due by ' + fmtDate(s.due_by) : '' }));
+  rows.sort((x, y) => (x.asset_id < y.asset_id ? -1 : x.asset_id > y.asset_id ? 1 : 0) || (x.c.title || '').localeCompare(y.c.title || '') || (x.date < y.date ? -1 : x.date > y.date ? 1 : 0));
+
+  const groups = FREQ_ORDER.map((fr) => {
+    const rs = rows.filter((r) => r.freq === fr);
+    const n = (k) => rs.filter((r) => r.kind === k).length;
+    return { fr, name: FREQ[fr], rs, done: n('done') + n('fail'), fail: n('fail'), skipped: n('skipped') + n('excused'), missed: n('missed'), due: n('due') };
+  }).filter((g) => g.rs.length);
+  const tot = (k) => groups.reduce((s, g) => s + g[k], 0);
+  const machineCell = (r) => `<b>${esc(r.asset_id)}</b><div class="tiny muted">${esc(r.a.name || '')}</div>`;
+  const periodTxt = (r) => (r.period ? fmtDate(r.period) : '');
+
+  const body = `${head(`<div class="row"><button class="btn" type="button" id="xlsx">Download Excel (.xlsx)</button><button class="btn primary" type="button" id="pdf">Print / Save PDF</button></div>`)}
+  ${form}
+  <section class="grid g4">
+    <div class="card tile"><span class="small muted">Checks done</span><span class="n">${tot('done')}</span><span class="small muted">${fmtShort(f.from)} to ${fmtShort(f.to)}</span></div>
+    <div class="card tile"><span class="small muted">With a failed item</span><span class="n ${tot('fail') ? 't-bad' : ''}">${tot('fail')}</span></div>
+    <div class="card tile"><span class="small muted">Skipped</span><span class="n ${tot('skipped') ? 't-warn' : ''}">${tot('skipped')}</span></div>
+    <div class="card tile"><span class="small muted">Missed</span><span class="n ${tot('missed') ? 't-bad' : ''}">${tot('missed')}</span>${tot('due') ? `<span class="small muted">${tot('due')} due now</span>` : ''}</div>
+  </section>
+  ${groups.map((g) => `<section class="card flush"><div style="padding:18px 22px 6px"><h2 style="margin:0">${esc(g.name)}</h2><p class="small muted" style="margin:4px 0 0">${g.done} done${g.fail ? ` · <span class="t-bad">${g.fail} with a failed item</span>` : ''}${g.skipped ? ` · ${g.skipped} skipped` : ''}${g.missed ? ` · <span class="t-bad">${g.missed} missed</span>` : ''}${g.due ? ` · ${g.due} due now` : ''}</p></div>
+    <div class="tablewrap"><table><thead><tr><th>Date</th><th>Machine</th><th>Check</th><th>Period</th><th>Status</th><th>By</th><th>Details</th></tr></thead><tbody>
+    ${g.rs.map((r) => `<tr><td style="white-space:nowrap">${r.at && r.kind !== 'missed' ? esc(fmtTime(r.at)) : esc(fmtDate(r.date))}</td><td>${machineCell(r)}</td>
+      <td>${esc(r.c.title || '')}<div class="tiny muted">${esc(r.c.doc_id || '')}${r.rev != null ? ' · rev ' + esc(r.rev) : ''}</div></td><td class="small">${esc(periodTxt(r))}</td>
+      <td>${chip(CH_STATUS[r.kind][0], CH_STATUS[r.kind][1])}</td><td class="small">${esc(r.by)}</td><td class="small" style="max-width:420px"><div style="white-space:pre-line">${esc(r.detail || '')}</div>${(r.corr || []).map((c) => `<div class="small" style="margin-top:6px;padding:6px 8px;background:var(--warn-bg);border-radius:6px"><b>Correction</b> by ${esc(c.corrected_by)}, ${esc(fmtTime(c.created_at))}: ${esc(c.reason)}</div>`).join('')}${r.answers && r.answers.length ? `<details style="margin-top:4px"><summary class="small">${r.answers.length} item${r.answers.length === 1 ? '' : 's'} · show answers</summary><table style="margin-top:6px"><tbody>${r.answers.map((y) => `<tr><td style="width:30px">${esc(y.seq)}</td><td>${esc(y.prompt)}${y.criteria ? `<div class="tiny muted">${esc(y.criteria)}</div>` : ''}${y.note ? `<div class="small t-bad">${esc(y.note)}</div>` : ''}</td><td style="width:70px;font-weight:700" class="${y.answer === 'no' ? 't-bad' : 't-ok'}">${esc(ansText(y))}</td></tr>`).join('')}</tbody></table></details>` : ''}</td></tr>`).join('')}
+    </tbody></table></div></section>`).join('') || '<section class="card"><p class="muted" style="margin:0">No checks were done, skipped or missed in this date range.</p></section>'}`;
+  app.innerHTML = officeShell(shellKey, body);
+  wire();
+
+  $('#pdf').addEventListener('click', () => {
+    const pStatus = (r) => `<span class="${CH_STATUS[r.kind][2]}">${CH_STATUS[r.kind][0]}</span>`;
+    const pDate = (r) => esc(r.at && r.kind !== 'missed' ? fmtTime(r.at) : fmtDate(r.date));
+    const pDetail = (r) => esc([r.detail, corrTxt(r)].filter(Boolean).join('\n')).replace(/\n/g, '<br>');
+    const full = f.detail !== 'summary';
+    const aTable = (r) => `<table class="ans"><thead><tr><th style="width:24px">#</th><th>Question</th><th style="width:28%">Acceptance criteria</th><th style="width:70px">Answer</th><th style="width:22%">Note</th></tr></thead><tbody>${r.answers.map((y) => `<tr><td>${esc(y.seq)}</td><td>${y.area ? `<span class="muted">${esc(y.area)} · </span>` : ''}${esc(y.prompt)}</td><td class="muted">${esc(y.criteria || '')}</td><td><b class="${y.answer === 'no' ? 'bad' : 'ok'}">${esc(ansText(y))}</b></td><td>${esc(y.note || '')}</td></tr>`).join('')}</tbody></table>`;
+    const gTable = (g) => `<table><thead><tr>${['Date', 'Machine', 'Checklist', 'Period', 'Status', 'By', 'Details'].map((h) => `<th>${h}</th>`).join('')}</tr></thead><tbody>${g.rs.map((r) => `<tr class="${full && r.answers && r.answers.length ? 'top' : ''}"><td>${pDate(r)}</td><td><b>${esc(r.asset_id)}</b><br><span class="muted">${esc(r.a.name || '')}</span></td>
+      <td>${esc(r.c.title || '')}<br><span class="muted">${esc(r.c.doc_id || '')}${r.rev != null ? ' rev ' + esc(r.rev) : ''}</span></td><td>${esc(periodTxt(r))}</td><td><span class="${CH_STATUS[r.kind][2]}">${CH_STATUS[r.kind][0]}</span></td><td>${esc(r.by)}</td><td>${pDetail(r)}</td></tr>
+      ${full && r.answers && r.answers.length ? `<tr class="sub"><td colspan="7">${aTable(r)}</td></tr>` : ''}`).join('')}</tbody></table>`;
+    printReport(f.by === 'asset' ? 'Machine Maintenance History' : 'Department Maintenance History', sub + (full ? ' · every question and answer' : ''),
+      `<style>tr.top td{border-bottom:none} tr.sub{page-break-inside:auto} tr.sub>td{padding:0 6px 8px 26px;border-top:none} table.ans tr{page-break-inside:avoid} table.ans{margin:2px 0 0;font-size:8.5pt} table.ans td,table.ans th{padding:1px 6px} table.ans th{background:#F7F7F8}</style>
+      <div class="tiles"><div class="tile">Checks done<b>${tot('done')}</b></div><div class="tile">With a failed item<b>${tot('fail')}</b></div><div class="tile">Skipped<b>${tot('skipped')}</b></div><div class="tile">Missed<b>${tot('missed')}</b></div>${tot('due') ? `<div class="tile">Due now<b>${tot('due')}</b></div>` : ''}</div>`
+      + (groups.map((g) => `<h2>${esc(g.name)} <span class="muted" style="font-weight:400;font-size:10pt">· ${g.done} done${g.fail ? `, ${g.fail} with a failed item` : ''}${g.skipped ? `, ${g.skipped} skipped` : ''}${g.missed ? `, ${g.missed} missed` : ''}${g.due ? `, ${g.due} due now` : ''}</span></h2>` + gTable(g)).join('') || '<p>No checks were done, skipped or missed in this date range.</p>')
+      + `<p class="muted" style="font-size:8.5pt;margin-top:10px">Each completed check is shown as it was answered on the floor, against the checklist revision in use at the time. Answers can't be edited after saving; any later correction is shown with who made it and when.</p>`);
+  });
+
+  $('#xlsx').addEventListener('click', async (e) => {
+    const btn = e.currentTarget; if (btn.disabled) return;
+    btn.disabled = true; btn.textContent = 'Building…';
+    try {
+      const ExcelJS = await loadExcel();
+      const wb = new ExcelJS.Workbook();
+      wb.creator = 'Fuse Asset Maintenance';
+      const styleHead = (ws, n) => {
+        const h = ws.getRow(n); h.font = { bold: true }; h.alignment = { vertical: 'middle', wrapText: true };
+        h.eachCell((c) => { c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEEF0F2' } }; c.border = { bottom: { style: 'thin' } }; });
+      };
+      const sum = wb.addWorksheet('Summary');
+      sum.columns = [{ width: 18 }, { width: 12 }, { width: 18 }, { width: 12 }, { width: 12 }, { width: 12 }];
+      sum.addRow([f.by === 'asset' ? 'Machine Maintenance History' : 'Department Maintenance History']).font = { bold: true, size: 14 };
+      sum.addRow([f.by === 'asset' ? 'Machine' : 'Department', title]);
+      sum.addRow(['From', fmtDate(f.from)]); sum.addRow(['To', fmtDate(f.to)]);
+      sum.addRow(['Generated', `${new Date().toLocaleString()}${profile.display_name ? ' by ' + profile.display_name : ''}`]);
+      sum.addRow([]);
+      sum.addRow(['Interval', 'Done', 'With a failed item', 'Skipped', 'Missed', 'Due now']); styleHead(sum, sum.rowCount);
+      groups.forEach((g) => sum.addRow([g.name, g.done, g.fail, g.skipped, g.missed, g.due]));
+      sum.addRow(['Total', tot('done'), tot('fail'), tot('skipped'), tot('missed'), tot('due')]).font = { bold: true };
+      const cols = [['Date', 12], ['Time', 10], ['Machine ID', 12], ['Machine', 28], ['Department', 14], ['Checklist', 34], ['Document', 14], ['Revision', 9], ['Period start', 12], ['Status', 18], ['By', 18], ['Details', 60], ['Corrections', 40], ['Record ID', 38]];
+      groups.forEach((g) => {
+        const ws = wb.addWorksheet(g.name.slice(0, 31), { views: [{ state: 'frozen', ySplit: 1 }] });
+        ws.columns = cols.map(([header, width]) => ({ header, width }));
+        styleHead(ws, 1);
+        g.rs.forEach((r) => {
+          const row = ws.addRow([xlDate(r.date), r.at && r.kind !== 'missed' ? fmtClock(r.at) : '', r.asset_id, r.a.name || '', r.a.department || '', r.c.title || '', r.c.doc_id || '', r.rev ?? '', r.period ? xlDate(r.period) : '', CH_STATUS[r.kind][0], r.by || '', r.detail || '', corrTxt(r), r.id || '']);
+          row.getCell(1).numFmt = 'mmm d, yyyy'; row.getCell(9).numFmt = 'mmm d, yyyy';
+          row.getCell(12).alignment = { wrapText: true, vertical: 'top' };
+          if (['fail', 'missed'].includes(r.kind)) row.getCell(10).font = { bold: true, color: { argb: 'FF991B1B' } };
+        });
+        ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: cols.length } };
+      });
+      const done = rows.filter((r) => r.answers && r.answers.length);
+      if (done.length) {
+        const ws = wb.addWorksheet('Questions & answers', { views: [{ state: 'frozen', ySplit: 1 }] });
+        ws.columns = [['Date', 12], ['Time', 10], ['Interval', 14], ['Machine ID', 12], ['Machine', 26], ['Department', 14], ['Checklist', 30], ['Document', 12], ['Revision', 9], ['Period start', 12], ['By', 18], ['#', 5], ['Area', 16], ['Question', 60], ['Acceptance criteria', 40], ['Answer', 12], ['OK', 6], ['Note', 40], ['Record ID', 38]].map(([header, width]) => ({ header, width }));
+        styleHead(ws, 1);
+        FREQ_ORDER.forEach((fr) => done.filter((r) => r.freq === fr).forEach((r) => r.answers.forEach((y) => {
+          const row = ws.addRow([xlDate(r.date), fmtClock(r.at), FREQ[fr], r.asset_id, r.a.name || '', r.a.department || '', r.c.title || '', r.c.doc_id || '', r.rev ?? '', r.period ? xlDate(r.period) : '', r.by, y.seq, y.area || '', y.prompt || '', y.criteria || '', ansText(y), y.answer === 'no' ? 'No' : 'Yes', y.note || '', r.id]);
+          row.getCell(1).numFmt = 'mmm d, yyyy'; row.getCell(10).numFmt = 'mmm d, yyyy'; row.getCell(14).alignment = { wrapText: true, vertical: 'top' }; row.getCell(15).alignment = { wrapText: true, vertical: 'top' };
+          if (y.answer === 'no') row.getCell(17).font = { bold: true, color: { argb: 'FF991B1B' } };
+        })));
+        ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: 19 } };
+      }
+      const buf = await wb.xlsx.writeBuffer();
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+      a.download = `${(f.by === 'asset' ? f.asset : f.dept).replace(/[^\w.-]+/g, '-')}-checks-${f.from}-to-${f.to}.xlsx`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    } catch (err) { toast(errMsg(err), true); } finally { btn.disabled = false; btn.textContent = 'Download Excel (.xlsx)'; }
+  });
+}, { sup: true });
+
 // ---------------------------------------------------------------- report helpers (tabs, PDF print)
-const REPORT_TABS = [['', 'Completed checks'], ['compliance', 'Compliance summary'], ['safety', 'Safety equipment log'], ['vehicles', 'Vehicles'], ['repairs', 'Repairs & downtime']];
+const REPORT_TABS = [['', 'Completed checks'], ['checks', 'Machine / department history'], ['compliance', 'Compliance summary'], ['safety', 'Safety equipment log'], ['vehicles', 'Vehicles'], ['repairs', 'Repairs & downtime']];
 function reportTabs(active) {
-  return `<div class="row" role="tablist">${REPORT_TABS.map(([k, t]) => `<a role="tab" aria-selected="${k === active}" class="pill" aria-pressed="${k === active}" href="#/reports${k ? '/' + k : ''}" style="display:inline-flex;align-items:center">${t}</a>`).join('')}</div>`;
+  const tabs = isAdmin() ? REPORT_TABS : REPORT_TABS.filter(([k]) => k === 'checks');
+  return `<div class="row" role="tablist">${tabs.map(([k, t]) => `<a role="tab" aria-selected="${k === active}" class="pill" aria-pressed="${k === active}" href="#/reports${k ? '/' + k : ''}" style="display:inline-flex;align-items:center">${t}</a>`).join('')}</div>`;
 }
 // Opens a clean printable copy of a report; the browser's print dialog saves it as PDF.
 function printReport(title, sub, sectionsHtml) {
@@ -1256,7 +1447,6 @@ function printReport(title, sub, sectionsHtml) {
   </style></head><body>
   <header><div><h1>${esc(title)}</h1><div class="sub">${esc(sub)}</div></div><img src="${new URL('logo-fuse.png', location.href).href}" alt="Fuse Fabrication &amp; Machine"></header>
   ${sectionsHtml}
-  <div class="sign"><div>Reviewed by</div><div>Signature</div><div>Date</div></div>
   <footer>Fuse Asset Maintenance · generated ${esc(new Date().toLocaleString())}${by ? ' by ' + esc(by) : ''}</footer>
   <script>window.onload=function(){setTimeout(function(){window.print()},300)}<\/script></body></html>`);
   w.document.close();
