@@ -313,13 +313,21 @@ Deno.serve(async (req) => {
       isCron = data === true;
     }
     if (!isCron) {
+      // Same check as manage-login: ask the database, as the caller, whether they're an admin.
+      // The database verifies the sign-in token, so its user id can be trusted once is_admin says yes.
       const token = (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
-      const { data: u } = await db.auth.getUser(token);
-      if (u?.user) {
-        const { data: p } = await db.from("profiles").select("role,email,display_name").eq("user_id", u.user.id).maybeSingle();
-        if (p?.role === "admin") admin = { user_id: u.user.id, email: p.email || "", name: p.display_name || "" };
-      }
-      if (!admin) return json({ error: "Not allowed" }, 403);
+      if (!token) return json({ error: "Please sign in again." }, 401);
+      const asCaller = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_ANON_KEY")!, {
+        auth: { persistSession: false, autoRefreshToken: false }, global: { headers: { Authorization: `Bearer ${token}` } },
+      });
+      const { data: isAdmin, error: roleErr } = await asCaller.rpc("is_admin");
+      if (roleErr) return json({ error: "Could not check your login: " + roleErr.message }, 401);
+      if (isAdmin !== true) return json({ error: "Only admins can send test emails." }, 403);
+      let uid = "";
+      try { uid = JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))).sub || ""; } catch (_) { /* bad token */ }
+      const { data: p } = await db.from("profiles").select("role,email,display_name").eq("user_id", uid).maybeSingle();
+      if (!p || p.role !== "admin") return json({ error: "Only admins can send test emails." }, 403);
+      admin = { user_id: uid, email: p.email || "", name: p.display_name || "" };
     }
     const s = await settings();
     if (action === "alerts") return json(await runAlerts(s));
