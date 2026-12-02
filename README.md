@@ -80,6 +80,13 @@ Click any column heading on the People and Logins tables to sort by it; click ag
 4. **QR labels (optional).** On each machine page, click **Print label**.
 5. **Tablets.** On each tablet, pick the department under **This tablet is in** on the name screen.
 
+## Exception report email
+An email goes to supervisors and admins at **11:30 am** on workdays (not on shop holidays). It lists today's daily checks that aren't done yet, plus new missed, skipped and failed checks to review. Each person only sees their own departments. No email is sent when there's nothing to show.
+
+- **Sending:** Resend, from `maintenance@notifications.fusefab.com`. The Resend key is stored in Supabase as the Edge Function secret `RESEND_API_KEY`, never in this repo. A `MAIL_FROM` secret overrides the sender.
+- **Code:** `supabase/functions/notify/` (deployed to Supabase as `notify`) and `supabase/email_report.sql` (run once in the SQL Editor). A scheduled job runs every 15 minutes on weekdays, and the function sends once a day at or after 11:30 Eastern.
+- **Settings:** **Admin → Email** (admins only). Turn the report on or off, use test mode (everything goes to one test address), send a test email, preview anyone's report, add each person's email address, and see recent emails.
+
 ## How due dates work
 - **Daily:** due every weekday (Monday–Friday) except holidays.
 - **Weekly:** Monday through Sunday.
