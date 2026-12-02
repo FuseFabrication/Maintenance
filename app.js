@@ -1889,12 +1889,12 @@ async function saveAssetDepts(id, list) {
   await q(sb.from('asset_departments').delete().eq('asset_id', id));
   if (shared.length) await q(sb.from('asset_departments').insert(shared.map((d) => ({ asset_id: id, department: d }))));
 }
-route('/admin(?:/(people|checklists|machines|holidays|logins|departments))?', async (tab) => {
+route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))?', async (tab) => {
   tab = tab || 'checklists';
   app.innerHTML = officeShell('/admin', '<div class="loading">Loading…</div>');
   await loadCore();
   const tabs = [['checklists', 'Checklists'], ['machines', 'Machines'], ['people', 'People'], ['holidays', 'Holidays']].concat(isAdmin() ? [['departments', 'Departments'], ['logins', 'Logins'], ['email', 'Email']] : []);
-  if (tab === 'departments' && !isAdmin()) tab = 'checklists';
+  if ((tab === 'departments' || tab === 'logins' || tab === 'email') && !isAdmin()) tab = 'checklists';
   let content = '';
   if (tab === 'checklists') {
     const cls = await q(sb.from('checklists').select('*, checklist_items(count)').order('asset_id'));
