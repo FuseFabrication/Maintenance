@@ -420,7 +420,7 @@ left join lateral (select * from public.inspections x
 -- Exceptions from the last 180 days:
 --   skipped – someone skipped a check and gave a reason
 --   missed  – a period ended with no check and no skip on record
---   failed  – a check was done and at least one item was answered No
+--   failed  – a check was done and at least one item failed (number out of range, or not the passing answer)
 -- "machine down" and "not in use" skips close automatically; everything
 -- else needs a supervisor's review.
 create or replace view public.v_exceptions with (security_invoker = true) as

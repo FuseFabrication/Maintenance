@@ -1032,7 +1032,7 @@ route('/exceptions', async () => {
     <div class="card tile"><span class="small muted">Needs review</span><span class="n t-warn">${needs.length}</span><span class="small muted">last ${f.days} days</span></div>
     <div class="card tile"><span class="small muted">Missed</span><span class="n t-bad">${all.filter((x) => x.kind === 'missed').length}</span><span class="small muted">period ended with nothing logged</span></div>
     <div class="card tile"><span class="small muted">Skipped</span><span class="n">${skipTotal}</span><span class="small muted">with a reason</span></div>
-    <div class="card tile"><span class="small muted">Failed items</span><span class="n">${all.filter((x) => x.kind === 'failed').length}</span><span class="small muted">check done, something answered No</span></div>
+    <div class="card tile"><span class="small muted">Failed items</span><span class="n">${all.filter((x) => x.kind === 'failed').length}</span><span class="small muted">check done, at least one item failed</span></div>
   </section>
   <form id="ef" class="row">
     ${sel('status', [['needs_review', 'Needs review'], ['', 'Any review status'], ['reviewed', 'Reviewed'], ['auto_closed', 'Auto-closed']], f.status, 'Review status')}
@@ -1893,7 +1893,7 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments))?', as
   tab = tab || 'checklists';
   app.innerHTML = officeShell('/admin', '<div class="loading">Loading…</div>');
   await loadCore();
-  const tabs = [['checklists', 'Checklists'], ['machines', 'Machines'], ['people', 'People'], ['holidays', 'Holidays']].concat(isAdmin() ? [['departments', 'Departments'], ['logins', 'Logins']] : []);
+  const tabs = [['checklists', 'Checklists'], ['machines', 'Machines'], ['people', 'People'], ['holidays', 'Holidays']].concat(isAdmin() ? [['departments', 'Departments'], ['logins', 'Logins'], ['email', 'Email']] : []);
   if (tab === 'departments' && !isAdmin()) tab = 'checklists';
   let content = '';
   if (tab === 'checklists') {
@@ -1989,6 +1989,42 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments))?', as
       <td>${p.role === 'supervisor' ? `<div class="row" style="gap:4px 12px;flex-wrap:wrap;max-width:420px">${depts.map((d) => `<label class="small" style="display:inline-flex;gap:4px;align-items:center;font-weight:400"><input type="checkbox" data-pdep="${p.user_id}" value="${esc(d)}" ${(p.departments || []).includes(d) ? 'checked' : ''}>${esc(d)}</label>`).join('')}
         <label class="small" style="display:inline-flex;gap:4px;align-items:center;font-weight:600"><input type="checkbox" data-pmaint="${p.user_id}" ${p.maintenance_all ? 'checked' : ''}>All maintenance checks (plant-wide)</label></div>` : '<span class="muted small">—</span>'}</td>
       <td><button class="btn sm" data-psave="${p.user_id}">Save</button></td></tr>`).join('')}</tbody></table></div></section>`;
+  } else if (tab === 'email') {
+    const [es, profs, ppl, logRows] = await Promise.all([
+      q(sb.from('email_settings').select('*').eq('id', 1).single()),
+      q(sb.from('profiles').select('user_id,login_id,display_name,role,departments,maintenance_all,email,notify_digest').in('role', ['supervisor', 'admin'])),
+      q(sb.from('people').select('name,employee_number')),
+      q(sb.from('email_log').select('created_at,kind,to_address,intended_for,subject,status,error,test').in('kind', ['digest', 'preview', 'test']).order('created_at', { ascending: false }).limit(25)),
+    ]);
+    const byNum = {}; ppl.forEach((x) => { if (x.employee_number) byNum[x.employee_number.toLowerCase()] = x.name; });
+    const nm = (p) => byNum[String(p.login_id || '').toLowerCase()] || p.display_name || p.login_id || '—';
+    const scope = (p) => p.role === 'admin' ? 'All departments' : [...(p.departments || []), ...(p.maintenance_all ? ['all maintenance checks'] : [])].join(', ') || '<span class="t-bad">No departments set</span>';
+    profs.sort((a, b) => (a.role === b.role ? nm(a).localeCompare(nm(b)) : a.role === 'admin' ? -1 : 1));
+    const me = profs.find((p) => p.user_id === session.user.id) || {};
+    const hh = es.digest_hour, mm = String(es.digest_minute ?? 0).padStart(2, '0');
+    const sendTime = `${hh > 12 ? hh - 12 : hh}:${mm} ${hh >= 12 ? 'pm' : 'am'}`;
+    const ready = profs.filter((p) => p.notify_digest && String(p.email || '').includes('@')).length;
+    const ST = { sent: ['Sent', 'c-ok'], failed: ['Failed', 'c-bad'], nothing_to_send: ['Nothing to send', 'c-grey'], no_provider: ['No email key', 'c-bad'], no_recipients: ['No one to send to', 'c-grey'] };
+    const KD = { digest: 'Exception report', preview: 'Preview', test: 'Test email' };
+    content = `<section class="card"><h2>Exception report email</h2>
+      <p class="small muted" style="margin-top:0">Each person below with an email address and the box ticked gets an email at <b>${sendTime}</b> on workdays (not on shop holidays): today's daily checks that aren't done yet, plus new missed, skipped and failed checks to review. They only see their own departments, the same as on the site. No email goes out when there's nothing to show.</p>
+      <div class="row" style="gap:10px 28px;align-items:flex-start">
+        <label style="display:flex;gap:8px;align-items:center;font-weight:700"><input type="checkbox" id="es-on" ${es.digest_enabled ? 'checked' : ''}> Send the ${sendTime} report</label>
+        <label style="display:flex;gap:8px;align-items:center;font-weight:700"><input type="checkbox" id="es-test" ${es.test_mode ? 'checked' : ''}> Test mode</label>
+        <label style="flex:1 1 260px">Test address <span class="small muted">(while test mode is on, every email goes here instead, marked [TEST])</span><input type="email" id="es-addr" value="${esc(es.test_address || '')}" placeholder="name@fusefab.com"></label>
+      </div>
+      <p class="small" style="margin:10px 0 0">${es.digest_enabled ? (es.test_mode ? `<span class="chip c-warn">On, test mode</span> Reports are built for ${ready} ${ready === 1 ? 'person' : 'people'} but all go to the test address.` : `<span class="chip c-ok">On</span> Reports go to ${ready} ${ready === 1 ? 'person' : 'people'}.`) : '<span class="chip c-grey">Off</span> No reports are sent.'}</p>
+      <div class="row" style="margin-top:12px"><button class="btn primary" id="es-save">Save</button>
+        <button class="btn" id="es-testmail">Send a test email</button>
+        <label class="row" style="gap:6px;align-items:center;margin:0"><select id="es-pv" aria-label="Whose report to preview">${profs.map((p) => `<option value="${p.user_id}" ${p.user_id === session.user.id ? 'selected' : ''}>${esc(nm(p))}</option>`).join('')}</select><button class="btn" id="es-preview">Preview their report</button></label></div>
+      <p class="small muted" style="margin:8px 0 0">Test emails and previews go to the test address, or to your own email below if there isn't one${me.email ? ` (${esc(me.email)})` : ''}. A preview shows that person's report as of right now and goes only to you.</p></section>
+    <section class="card flush"><div style="padding:16px 22px 4px"><h2 style="margin:0">Who gets it</h2><p class="small muted" style="margin:4px 0 0">Supervisor and admin logins. Departments are set on the <a href="#/admin/logins">Logins</a> tab.</p></div><div class="tablewrap"><table id="etab"><thead><tr><th>Name</th><th>Role</th><th>Sees</th><th>Email address</th><th>Gets the report</th><th data-nosort></th></tr></thead><tbody>
+    ${profs.map((p) => `<tr><td data-sv="${esc(nm(p))}"><b>${esc(nm(p))}</b>${p.user_id === session.user.id ? ' <span class="small muted">(you)</span>' : ''}</td><td data-sv="${esc(p.role)}">${esc(p.role)}</td><td class="small">${scope(p)}</td>
+      <td data-sv="${esc(p.email || '')}"><input type="email" data-eaddr="${p.user_id}" value="${esc(p.email || '')}" placeholder="name@fusefab.com" aria-label="Email address" style="min-width:220px"></td>
+      <td data-sv="${p.notify_digest ? 1 : 0}"><input type="checkbox" data-edig="${p.user_id}" ${p.notify_digest ? 'checked' : ''} aria-label="Gets the report"></td>
+      <td><button class="btn sm" data-esave="${p.user_id}">Save</button></td></tr>`).join('') || '<tr><td colspan="6" class="muted">No supervisor or admin logins yet.</td></tr>'}</tbody></table></div></section>
+    <section class="card flush"><div style="padding:16px 22px 4px"><h2 style="margin:0">Recent emails</h2></div><div class="tablewrap"><table><thead><tr><th>When</th><th>What</th><th>To</th><th>Subject</th><th>Result</th></tr></thead><tbody>
+    ${logRows.filter((l) => l.to_address || l.status !== 'nothing_to_send' || l.kind === 'digest').map((l) => `<tr><td class="small">${esc(fmtTime(l.created_at))}</td><td class="small">${esc(KD[l.kind] || l.kind)}</td><td class="small">${esc(l.to_address || '—')}${l.intended_for && l.intended_for !== l.to_address ? `<div class="tiny muted">for ${esc(l.intended_for)}</div>` : ''}</td><td class="small">${esc(l.subject || '')}</td><td class="small">${chip(...(ST[l.status] || [l.status, 'c-grey']))}${l.error ? `<div class="tiny t-bad">${esc(l.error)}</div>` : ''}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">Nothing sent yet.</td></tr>'}</tbody></table></div></section>`;
   }
   app.innerHTML = officeShell('/admin', `<div class="head"><h1>Admin</h1></div>
     <div class="row" role="tablist">${tabs.map(([k, t]) => `<a role="tab" aria-selected="${k === tab}" class="pill" aria-pressed="${k === tab}" href="#/admin/${k}" style="display:inline-flex;align-items:center">${t}</a>`).join('')}</div>${content}`, await exceptionBadge());
@@ -2106,6 +2142,36 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments))?', as
       }
       await q(sb.from('profiles').update(upd).eq('user_id', uid));
       if (uid === session.user.id) profile = null;
+      toast('Saved'); render();
+    })));
+  }
+  if (tab === 'email') {
+    makeSortable($('#etab'), 'email');
+    const notify = async (body) => {
+      const { data, error } = await sb.functions.invoke('notify', { body });
+      if (error) { let m = errMsg(error); try { const b = await error.context.json(); if (b && b.error) m = b.error; } catch (_) { /* keep message */ } throw new Error(m); }
+      if (data && data.error) throw new Error(data.error);
+      return data;
+    };
+    const result = (r, what) => {
+      if (r.status === 'sent') toast(`${what} sent.`);
+      else if (r.status === 'nothing_to_send') toast(r.message || 'Nothing to show right now, so no email would go out.');
+      else if (r.status === 'no_provider') toast('No email key is set in Supabase yet (RESEND_API_KEY).', true);
+      else toast(`${what} didn't send: ${r.error || r.status}`, true);
+    };
+    $('#es-save').addEventListener('click', (e) => busy(e.target, async () => {
+      const on = $('#es-on').checked, test = $('#es-test').checked, addr = $('#es-addr').value.trim();
+      if (test && on && !addr.includes('@')) { toast('Add a test address, or turn test mode off.', true); return; }
+      if (on && !test && !confirm('Turn on the exception report for everyone ticked below? Real emails will go out from the next report time.')) return;
+      await q(sb.from('email_settings').update({ digest_enabled: on, test_mode: test, test_address: addr }).eq('id', 1));
+      toast('Saved'); render();
+    }));
+    $('#es-testmail').addEventListener('click', (e) => busy(e.target, async () => result(await notify({ action: 'test', to: $('#es-addr').value.trim() || undefined }), 'Test email')));
+    $('#es-preview').addEventListener('click', (e) => busy(e.target, async () => result(await notify({ action: 'preview', user_id: $('#es-pv').value, to: $('#es-addr').value.trim() || undefined }), 'Preview')));
+    $$('[data-esave]').forEach((b) => b.addEventListener('click', () => busy(b, async () => {
+      const uid = b.dataset.esave, addr = $(`[data-eaddr="${uid}"]`).value.trim();
+      if (addr && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr)) { toast('That email address doesn\'t look right.', true); return; }
+      await q(sb.from('profiles').update({ email: addr || null, notify_digest: $(`[data-edig="${uid}"]`).checked }).eq('user_id', uid));
       toast('Saved'); render();
     })));
   }
