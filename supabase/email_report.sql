@@ -44,3 +44,9 @@ revoke all on function public.exception_report_for(uuid, timestamptz) from publi
 -- at or after 11:30 local time, so daylight saving time doesn't move it.
 select cron.unschedule('email-digest') where exists (select 1 from cron.job where jobname = 'email-digest');
 select cron.schedule('email-digest', '*/15 * * * 1-5', $c$select public.notify_call('digest')$c$);
+
+-- The notify function runs as service_role, which this project doesn't grant table access by default.
+grant select on public.profiles, public.holidays, public.assets, public.checklists to service_role;
+grant execute on function public.exception_report_for(uuid, timestamptz) to service_role;
+grant execute on function public.email_recipients(text, text, uuid) to service_role;
+grant execute on function public.notify_check_secret(text) to service_role;
