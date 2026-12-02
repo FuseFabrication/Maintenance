@@ -2009,7 +2009,8 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
     content = `<section class="card"><h2>Exception report email</h2>
       <p class="small muted" style="margin-top:0">Each person below with an email address and the box ticked gets an email at <b>${sendTime}</b> on workdays (not on shop holidays): today's daily checks that aren't done yet, plus new missed, skipped and failed checks to review. They only see their own departments, the same as on the site. No email goes out when there's nothing to show.</p>
       <div class="row" style="gap:10px 28px;align-items:flex-start">
-        <label style="display:flex;gap:8px;align-items:center;font-weight:700"><input type="checkbox" id="es-on" ${es.digest_enabled ? 'checked' : ''}> Send the ${sendTime} report</label>
+        <label style="display:flex;gap:8px;align-items:center;font-weight:700"><input type="checkbox" id="es-on" data-live="${es.digest_enabled && !es.test_mode ? 1 : 0}" ${es.digest_enabled ? 'checked' : ''}> Send the daily report</label>
+        <label style="flex:0 0 auto">Send time <span class="small muted">(workdays, Eastern)</span><select id="es-time" aria-label="Send time">${Array.from({ length: (20 - 4) * 4 + 1 }, (_, i) => 4 * 60 + i * 15).map((t) => { const h = Math.floor(t / 60), m = t % 60; return `<option value="${h}:${m}" ${h === hh && m === Number(mm) ? 'selected' : ''}>${h > 12 ? h - 12 : h}:${String(m).padStart(2, '0')} ${h >= 12 ? 'pm' : 'am'}</option>`; }).join('')}</select></label>
         <label style="display:flex;gap:8px;align-items:center;font-weight:700"><input type="checkbox" id="es-test" ${es.test_mode ? 'checked' : ''}> Test mode</label>
         <label style="flex:1 1 260px">Test address <span class="small muted">(while test mode is on, every email goes here instead, marked [TEST])</span><input type="email" id="es-addr" value="${esc(es.test_address || '')}" placeholder="name@fusefab.com"></label>
       </div>
@@ -2161,9 +2162,10 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
     };
     $('#es-save').addEventListener('click', (e) => busy(e.target, async () => {
       const on = $('#es-on').checked, test = $('#es-test').checked, addr = $('#es-addr').value.trim();
+      const [th, tm] = $('#es-time').value.split(':').map(Number);
       if (test && on && !addr.includes('@')) { toast('Add a test address, or turn test mode off.', true); return; }
-      if (on && !test && !confirm('Turn on the exception report for everyone ticked below? Real emails will go out from the next report time.')) return;
-      await q(sb.from('email_settings').update({ digest_enabled: on, test_mode: test, test_address: addr }).eq('id', 1));
+      if (on && !test && $('#es-on').dataset.live !== '1' && !confirm('Turn on the exception report for everyone ticked below? Real emails will go out from the next report time.')) return;
+      await q(sb.from('email_settings').update({ digest_enabled: on, test_mode: test, test_address: addr, digest_hour: th, digest_minute: tm }).eq('id', 1));
       toast('Saved'); render();
     }));
     $('#es-testmail').addEventListener('click', (e) => busy(e.target, async () => result(await notify({ action: 'test', to: $('#es-addr').value.trim() || undefined }), 'Test email')));
