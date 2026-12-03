@@ -59,6 +59,19 @@ label{display:flex;flex-direction:column;gap:6px;font-weight:600;font-size:14px}
 .tile .n{font-family:'Space Grotesk',sans-serif;font-size:34px;font-weight:700}
 .bar{height:8px;border-radius:4px;background:var(--line2);overflow:hidden}.bar>div{height:8px;background:var(--accent)}
 .tablewrap{overflow-x:auto}
+/* long lists: the table scrolls inside the card and its heading row stays at the top */
+.tablewrap.sticky{max-height:calc(100vh - 150px);overflow:auto}
+.tablewrap.sticky thead th{position:sticky;top:0;z-index:2;box-shadow:inset 0 -1px 0 var(--line)}
+/* Admin > Machines: tight columns instead of stretching across the page */
+.card.fit{width:fit-content;max-width:100%}
+table.compact{width:auto} table.compact th,table.compact td{padding:6px 8px} table.compact td{vertical-align:middle}
+table.compact td.nm{min-width:170px;max-width:250px} table.compact th.dcol{text-align:center;font-size:11px;letter-spacing:0;text-transform:none;white-space:normal;width:58px;min-width:0;line-height:1.2;padding:6px 4px}
+table.compact .btn.sm{height:30px} table.compact .chip{padding:2px 8px}
+table.compact td.dcol{text-align:center;padding:4px 6px}
+/* failed-item photos */
+.phs{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px} .phs img{width:72px;height:72px;object-fit:cover;border-radius:6px;border:1px solid var(--line)}
+.phprev{display:flex;gap:10px;flex-wrap:wrap} .phthumb{position:relative} .phthumb img{width:110px;height:110px;object-fit:cover;border-radius:10px;border:1px solid var(--line);display:block}
+.phthumb button{position:absolute;top:-8px;right:-8px;width:32px;height:32px;border-radius:50%;border:0;background:#1C1F23;color:#fff;font-size:18px;line-height:1;cursor:pointer}
 table{width:100%;border-collapse:collapse;font-size:14px}
 th{text-align:left;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);font-weight:600;background:#F9F9F7;padding:10px 14px;white-space:nowrap}
 .sorth{all:unset;cursor:pointer;display:inline-flex;align-items:center;gap:4px;font:inherit;text-transform:inherit;letter-spacing:inherit;color:inherit}.sorth:hover{color:var(--ink)}.sorth:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
