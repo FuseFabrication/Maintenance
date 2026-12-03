@@ -251,11 +251,14 @@ create table if not exists public.maintenance_logs (
 create table if not exists public.exception_reviews (
   id            uuid primary key default gen_random_uuid(),
   exception_key text not null,
-  action        text not null check (action in ('acknowledged','made_up','corrective_action')),
-  note          text not null check (length(trim(note)) > 0),
+  -- not_used = "Machine not used": clears a missed check with no note. Every other action needs a note.
+  action        text not null check (action in ('not_used','acknowledged','made_up','corrective_action')),
+  note          text not null default '',
   reviewed_by   text not null check (length(trim(reviewed_by)) > 0),
   created_at    timestamptz not null default now(),
-  user_id       uuid default auth.uid()
+  user_id       uuid default auth.uid(),
+  constraint exception_reviews_note_check check (action = 'not_used' or length(trim(note)) > 0),
+  constraint exception_reviews_not_used_missed check (action <> 'not_used' or exception_key like 'missed:%')
 );
 
 -- Corrections to a record. The original is never changed.

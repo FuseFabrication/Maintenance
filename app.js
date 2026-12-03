@@ -24,7 +24,10 @@ const KIND = { missed: 'Missed', skipped: 'Skipped', failed: 'Failed item' };
 const KIND_CHIP = { missed: 'c-bad', skipped: 'c-warn', failed: 'c-info' };
 const REVIEW = { needs_review: 'Needs review', reviewed: 'Reviewed', auto_closed: 'Auto-closed' };
 const REVIEW_CHIP = { needs_review: 'c-acc', reviewed: 'c-grey', auto_closed: 'c-grey' };
-const ACTIONS = { acknowledged: 'Acknowledged', made_up: 'Made up / done later', corrective_action: 'Corrective action taken' };
+const ACTIONS = { not_used: 'Machine not used', acknowledged: 'Acknowledged', made_up: 'Made up / done later', corrective_action: 'Corrective action taken' };
+// "Machine not used" clears a missed daily or weekly check with no note needed. Every other action needs a note.
+const NOT_USED_FREQS = ['daily', 'weekly'];
+const canNotUsed = (x) => x.kind === 'missed' && NOT_USED_FREQS.includes(x.frequency);
 const LOG_KIND = { repair: 'Repair', pm: 'Preventive maintenance', inspection: 'Inspection', calibration: 'Calibration', other: 'Other work', oil_change: 'Oil change', tires: 'Tires', vehicle_other: 'Other vehicle service' };
 // Vehicles (FUSE-VEH-*) and trailers (FUSE-TRL-*) get their own service log types; trailers have no engine, so no oil change.
 const isVeh = (id) => /^FUSE-VEH-/.test(id);
@@ -1094,9 +1097,9 @@ route('/exceptions', async () => {
   ${rows.map((x, i) => `<tr><td style="white-space:nowrap">${fmtShort(x.period_start)}${x.frequency !== 'daily' ? `<div class="tiny muted">${FREQ[x.frequency]}</div>` : ''}</td>
     <td><a class="tag" href="#/machine/${encodeURIComponent(x.asset_id)}" style="text-decoration:none">${esc(x.asset_id)}</a><div class="tiny muted">${esc(x.department || '')}</div></td>
     <td>${esc(x.title)}</td><td>${chip(KIND[x.kind], KIND_CHIP[x.kind])}</td>
-    <td style="max-width:300px">${esc(x.detail || '')}${x.review_note ? `<div class="small" style="margin-top:6px"><b>${esc(ACTIONS[x.review_action])}</b> by ${esc(x.reviewed_by)} · ${fmtShort(x.reviewed_at)}: ${esc(x.review_note)}</div>` : ''}</td>
+    <td style="max-width:300px">${esc(x.detail || '')}${x.review_action ? `<div class="small" style="margin-top:6px"><b>${esc(ACTIONS[x.review_action] || x.review_action)}</b> by ${esc(x.reviewed_by)} · ${fmtShort(x.reviewed_at)}${x.review_note ? ': ' + esc(x.review_note) : ''}</div>` : ''}</td>
     <td class="small">${esc(x.by_name || '—')}</td><td>${chip(REVIEW[x.review_status], REVIEW_CHIP[x.review_status])}</td>
-    <td>${x.review_status === 'needs_review' && isSup() ? `<button class="btn sm" type="button" data-rev="${i}">Review</button>` : ''}</td></tr>
+    <td style="white-space:nowrap">${x.review_status === 'needs_review' && isSup() ? `${canNotUsed(x) ? `<button class="btn sm" type="button" data-notused="${i}" title="Clear as Machine not used (no note needed)">Not used</button> ` : ''}<button class="btn sm" type="button" data-rev="${i}">Review</button>` : ''}</td></tr>
     <tr data-rev-row="${i}" hidden><td colspan="8" style="background:var(--accent-soft)"></td></tr>`).join('') || '<tr><td colspan="8" class="muted" style="padding:28px;text-align:center">No exceptions match these filters.</td></tr>'}
   </tbody></table></div></section>
   <div class="grid g2">
@@ -1116,17 +1119,34 @@ route('/exceptions', async () => {
     const tr = $(`[data-rev-row="${i}"]`);
     tr.hidden = !tr.hidden;
     const cell = $('td', tr);
+    const acts = Object.entries(ACTIONS).filter(([k]) => k !== 'not_used' || canNotUsed(x));
     cell.innerHTML = `<form class="row" style="align-items:flex-end">
-      <label>Action<select name="action">${Object.entries(ACTIONS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
-      <label style="flex:1 1 300px">Note (required)<input name="note" required placeholder="What was done about it?"></label>
+      <label>Action<select name="action">${acts.map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
+      <label style="flex:1 1 300px"><span class="nlbl"></span><input name="note"></label>
       <label>Reviewed by<input name="by" required value="${esc(profile.display_name)}"></label>
       <button class="btn dark" type="submit">Save review</button></form>`;
-    $('form', cell).addEventListener('submit', (e) => {
+    const form = $('form', cell), act = form.elements.action, note = form.elements.note;
+    const syncNote = () => {
+      const free = act.value === 'not_used';
+      note.required = !free;
+      note.placeholder = free ? 'Optional' : 'What was done about it?';
+      $('.nlbl', form).textContent = free ? 'Note (optional)' : 'Note (required)';
+    };
+    act.addEventListener('change', syncNote); syncNote();
+    form.addEventListener('submit', (e) => {
       e.preventDefault(); const f2 = formData(e.target);
       busy($('button', e.target), async () => {
-        await q(sb.from('exception_reviews').insert({ exception_key: x.exception_key, action: f2.action, note: f2.note, reviewed_by: f2.by }));
+        await q(sb.from('exception_reviews').insert({ exception_key: x.exception_key, action: f2.action, note: String(f2.note || '').trim(), reviewed_by: f2.by }));
         toast('Review saved'); render();
       });
+    });
+  }));
+  // One tap: clear a missed daily/weekly as "Machine not used" under the signed-in person's name.
+  $$('[data-notused]').forEach((btn) => btn.addEventListener('click', () => {
+    const x = rows[btn.dataset.notused];
+    busy(btn, async () => {
+      await q(sb.from('exception_reviews').insert({ exception_key: x.exception_key, action: 'not_used', note: '', reviewed_by: profile.display_name }));
+      toast('Cleared: machine not used'); render();
     });
   }));
 });
@@ -1349,7 +1369,7 @@ route('/reports/checks', async () => {
     q(sb.from('checklists').select('id,asset_id,frequency,title,doc_id,revision,assigned_group,active').in('asset_id', ids)),
     q(sb.from('inspections').select('id,checklist_id,asset_id,frequency,revision,period_start,performed_by,performed_at,result,answers,notes').in('asset_id', ids).gte('performed_at', lo).lt('performed_at', hi).order('performed_at').limit(20000)),
     q(sb.from('skips').select('id,checklist_id,asset_id,frequency,period_start,reason,note,makeup,reported_by,created_at').in('asset_id', ids).gte('created_at', lo).lt('created_at', hi).limit(20000)),
-    q(sb.from('v_exceptions').select('checklist_id,asset_id,frequency,period_start,occurred_at,review_status,reviewed_by,review_note').eq('kind', 'missed').in('asset_id', ids).gte('period_start', addDays(f.from, -366)).lte('period_start', f.to).limit(20000)),
+    q(sb.from('v_exceptions').select('checklist_id,asset_id,frequency,period_start,occurred_at,review_status,review_action,reviewed_by,review_note').eq('kind', 'missed').in('asset_id', ids).gte('period_start', addDays(f.from, -366)).lte('period_start', f.to).limit(20000)),
     q(sb.from('corrections').select('target_type,target_id,reason,corrected_by,created_at').in('asset_id', ids).order('created_at').limit(20000)),
   ]);
   const clById = {}; cls.forEach((c) => { clById[c.id] = c; });
@@ -1367,7 +1387,7 @@ route('/reports/checks', async () => {
       detail: [SKIP_REASONS[x.reason] || x.reason, x.note, x.makeup ? 'Make-up: ' + x.makeup : ''].filter(Boolean).join(' · ') }); });
   miss.forEach((x) => { const d = x.occurred_at ? shopDay(x.occurred_at) : x.period_start; if (!inRange(d)) return;
     add({ kind: 'missed', date: d, at: x.occurred_at, checklist_id: x.checklist_id, asset_id: x.asset_id, freq: x.frequency, period: x.period_start, by: '',
-      detail: x.reviewed_by ? `Reviewed by ${x.reviewed_by}${x.review_note ? ': ' + x.review_note : ''}` : 'Not reviewed yet' }); });
+      detail: x.reviewed_by ? `${x.review_action === 'not_used' ? 'Machine not used – reviewed' : 'Reviewed'} by ${x.reviewed_by}${x.review_note ? ': ' + x.review_note : ''}` : 'Not reviewed yet' }); });
   if (f.to >= today) core.status.filter((s) => ids.includes(s.asset_id) && s.state === 'due' && s.asset_status !== 'retired')
     .forEach((s) => add({ kind: 'due', date: today, at: null, checklist_id: s.checklist_id, asset_id: s.asset_id, freq: s.frequency, period: s.period_start, by: '', detail: s.due_by ? 'Due by ' + fmtDate(s.due_by) : '' }));
   rows.sort((x, y) => (x.asset_id < y.asset_id ? -1 : x.asset_id > y.asset_id ? 1 : 0) || (x.c.title || '').localeCompare(y.c.title || '') || (x.date < y.date ? -1 : x.date > y.date ? 1 : 0));
