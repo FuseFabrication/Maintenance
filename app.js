@@ -306,6 +306,8 @@ async function loadCore() {
   mans.forEach((m) => { if (uploaded.has(m.id) && assetById[m.asset_id]) assetById[m.asset_id].hasManual = true; });
   links.forEach((l) => { if (uploaded.has(l.manual_id) && assetById[l.asset_id]) assetById[l.asset_id].hasManual = true; });
   shared.forEach((s) => { if (assetById[s.asset_id]) assetById[s.asset_id].shared.push(s.department); });
+  // A Down machine has nothing due: its open checks count as not due everywhere (map, lists, dashboard).
+  status.forEach((s) => { if (s.asset_status === 'down' && s.state === 'due') { s.state = 'not_due'; s.due_this_period = false; s.down = true; } });
   status.forEach((s) => { if (assetById[s.asset_id]) assetById[s.asset_id].checks.push(s); });
   assets.forEach((a) => a.checks.sort((x, y) => FREQ_ORDER.indexOf(x.frequency) - FREQ_ORDER.indexOf(y.frequency)));
   assets.forEach((a) => { a.isSSI = isSSI(a); });
@@ -337,12 +339,14 @@ function dailyState(a) {
   if (!d) return { text: 'No daily checklist', cls: '', st: 'none' };
   if (d.state === 'done') return { text: `Done${d.done_result === 'fail' ? ' – item failed' : ''} · ${d.done_by}, ${fmtClock(d.done_at)}`, cls: d.done_result === 'fail' ? 't-bad' : 't-ok', st: 'done' };
   if (d.state === 'skipped') return { text: `Skipped · ${d.skipped_by}`, cls: 'muted', st: 'skipped' };
+  if (d.down) return { text: 'Machine down – nothing due', cls: 'muted', st: 'not_due' };
   if (d.state === 'not_due') return { text: 'Not due today', cls: 'muted', st: 'not_due' };
   return { text: 'Daily check due', cls: 't-warn', st: 'due' };
 }
 function checkStateChip(c) {
   if (c.state === 'done') return chip(c.done_result === 'fail' ? 'Done – item failed' : 'Done', c.done_result === 'fail' ? 'c-info' : 'c-ok');
   if (c.state === 'skipped') return chip('Skipped', 'c-warn');
+  if (c.down) return chip('Not due – machine down', 'c-grey');
   if (c.state === 'not_due') return chip('Not due today', 'c-grey');
   return chip('Due by ' + fmtShort(c.due_by), 'c-acc');
 }
@@ -829,7 +833,7 @@ route('/machine/([^/?]+)', async (id) => {
   const corrBtn = (type, rid) => isAdmin() ? `<button type="button" class="btn sm" data-correct="${type}:${rid}">Add correction</button>` : '';
   const hist = [
     ...insp.map((r) => ({ at: r.performed_at, html: `${chip(FREQ[r.frequency] + ' check', r.result === 'fail' ? 'c-info' : 'c-ok')} <b>${r.result === 'fail' ? 'Done – item failed' : 'Done – all passed'}</b> · Rev ${r.revision}
-      <details style="margin-top:6px"><summary class="small">${r.answers.length} item${r.answers.length === 1 ? '' : 's'} · show answers</summary><table style="margin-top:6px"><tbody>${r.answers.map((x) => `<tr><td style="width:36px">${x.seq}</td><td>${esc(x.prompt)}${x.note ? `<div class="small t-bad">${esc(x.note)}</div>` : ''}</td><td style="width:60px;font-weight:700" class="${x.answer === 'no' ? 't-bad' : 't-ok'}">${x.response ? (x.response === 'no' ? 'No' : x.response === 'na' ? 'N/A' : 'Yes') : x.value != null ? esc(x.value) : (x.answer === 'no' ? 'No' : 'Yes')}</td></tr>`).join('')}</tbody></table>${r.notes ? `<p class="small">Notes: ${esc(r.notes)}</p>` : ''}</details>${corrHtml('inspection', r.id)}`, who: r.performed_by, type: 'inspection', id: r.id })),
+      <details style="margin-top:6px"><summary class="small">${r.answers.length} item${r.answers.length === 1 ? '' : 's'} · show answers</summary><table style="margin-top:6px"><tbody>${r.answers.map((x) => `<tr><td style="width:36px">${x.seq}</td><td>${esc(x.prompt)}${x.note ? `<div class="small t-bad">${esc(x.note)}</div>` : ''}${photoSlot(photosOf(x))}</td><td style="width:60px;font-weight:700" class="${x.answer === 'no' ? 't-bad' : 't-ok'}">${x.response ? (x.response === 'no' ? 'No' : x.response === 'na' ? 'N/A' : 'Yes') : x.value != null ? esc(x.value) : (x.answer === 'no' ? 'No' : 'Yes')}</td></tr>`).join('')}</tbody></table>${r.notes ? `<p class="small">Notes: ${esc(r.notes)}</p>` : ''}</details>${corrHtml('inspection', r.id)}`, who: r.performed_by, type: 'inspection', id: r.id })),
     ...skips.map((r) => ({ at: r.created_at, html: `${chip(FREQ[r.frequency] + ' check skipped', 'c-warn')} <b>${esc(SKIP_REASONS[r.reason])}</b><div class="small muted">${esc(r.note)}${r.makeup ? ' · make-up: ' + esc(r.makeup) : ''}</div>${corrHtml('skip', r.id)}`, who: r.reported_by, type: 'skip', id: r.id })),
     ...probs.map((r) => ({ at: r.created_at, html: `${chip('Problem', 'c-bad')} <b>${esc(r.category)}</b>${r.loto ? ' · LOTO applied' : ''}<div class="small">${esc(r.description)}</div>${corrHtml('problem', r.id)}`, who: r.reported_by, type: 'problem', id: r.id })),
     ...chg.map((r) => ({ at: r.created_at, html: `${chip('Status', 'c-grey')} ${esc(STATUS[r.old_status] || r.old_status || '—')} → <b>${esc(STATUS[r.new_status] || r.new_status)}</b>${r.note ? `<div class="small muted">${esc(r.note)}</div>` : ''}${corrHtml('status_change', r.id)}`, who: r.changed_by, type: 'status_change', id: r.id })),
@@ -922,7 +926,7 @@ route('/machine/([^/?]+)', async (id) => {
           <div class="row" style="gap:8px"><button class="btn sm" type="button" id="cpy">Copy link</button><button class="btn sm" type="button" id="prt">Print label</button></div></div></div></section>
     </div>
   </div>`;
-  app.innerHTML = officeShell('/machines', body, await exceptionBadge());
+  app.innerHTML = officeShell('/machines', body, await exceptionBadge()); wirePhotos();
 
   const uploadManual = async (manualId, file) => {
     if (file.size > 50 * 1024 * 1024) throw new Error('That file is over 50 MB');
@@ -1078,6 +1082,10 @@ route('/exceptions', async () => {
   let [rows, all] = await Promise.all([b, q(sb.from('v_exceptions').select('kind,review_status,asset_id,checklist_id,asset_name,department,detail').gte('occurred_at', since))]).then(([r, a]) => { if (r.error) throw r.error; return [r.data, a]; });
   rows = rows.filter((x) => canSee(x.asset_id, x.checklist_id));
   all = all.filter((x) => canSee(x.asset_id, x.checklist_id));
+  // Photos taken on failed items (optional), keyed by exception.
+  const failIds = rows.filter((x) => x.kind === 'failed').map((x) => x.exception_key.slice(5));
+  const exPhotos = {};
+  for (let i = 0; i < failIds.length; i += 100) (await q(sb.from('inspections').select('id,answers').in('id', failIds.slice(i, i + 100)))).forEach((r) => { const ps = (r.answers || []).flatMap(photosOf); if (ps.length) exPhotos['fail:' + r.id] = ps; });
   const needs = all.filter((x) => x.review_status === 'needs_review');
   const repeat = {};
   all.filter((x) => x.review_status !== 'auto_closed').forEach((x) => { repeat[x.asset_id] = repeat[x.asset_id] || { id: x.asset_id, name: x.asset_name, dept: x.department, n: 0 }; repeat[x.asset_id].n++; });
@@ -1102,11 +1110,11 @@ route('/exceptions', async () => {
     ${sel('freq', [['', 'All frequencies'], ...FREQ_ORDER.map((x) => [x, FREQ[x]])], f.freq, 'Frequency')}
     ${sel('days', [[7, 'Last 7 days'], [30, 'Last 30 days'], [90, 'Last 90 days'], [180, 'Last 180 days']], f.days, 'Period')}
   </form>
-  <section class="card flush"><div class="tablewrap"><table><thead><tr><th>Period</th><th>Machine</th><th>Check</th><th>Type</th><th>Details</th><th>By</th><th>Status</th><th></th></tr></thead><tbody>
+  <section class="card flush"><div class="tablewrap sticky"><table><thead><tr><th>Period</th><th>Machine</th><th>Check</th><th>Type</th><th>Details</th><th>By</th><th>Status</th><th></th></tr></thead><tbody>
   ${rows.map((x, i) => `<tr><td style="white-space:nowrap">${fmtShort(x.period_start)}${x.frequency !== 'daily' ? `<div class="tiny muted">${FREQ[x.frequency]}</div>` : ''}</td>
     <td><a class="tag" href="#/machine/${encodeURIComponent(x.asset_id)}" style="text-decoration:none">${esc(x.asset_id)}</a><div class="tiny muted">${esc(x.department || '')}</div></td>
     <td>${esc(x.title)}</td><td>${chip(KIND[x.kind], KIND_CHIP[x.kind])}</td>
-    <td style="max-width:300px">${esc(x.detail || '')}${x.review_action ? `<div class="small" style="margin-top:6px"><b>${esc(ACTIONS[x.review_action] || x.review_action)}</b> by ${esc(x.reviewed_by)} · ${fmtShort(x.reviewed_at)}${x.review_note ? ': ' + esc(x.review_note) : ''}</div>` : ''}</td>
+    <td style="max-width:300px">${esc(x.detail || '')}${photoSlot(exPhotos[x.exception_key])}${x.review_action ? `<div class="small" style="margin-top:6px"><b>${esc(ACTIONS[x.review_action] || x.review_action)}</b> by ${esc(x.reviewed_by)} · ${fmtShort(x.reviewed_at)}${x.review_note ? ': ' + esc(x.review_note) : ''}</div>` : ''}</td>
     <td class="small">${esc(x.by_name || '—')}</td><td>${chip(REVIEW[x.review_status], REVIEW_CHIP[x.review_status])}</td>
     <td style="white-space:nowrap">${x.review_status === 'needs_review' && isSup() ? `${canNotUsed(x) ? `<button class="btn sm" type="button" data-notused="${i}" title="Clear as Machine not used (no note needed)">Not used</button> ` : ''}<button class="btn sm" type="button" data-rev="${i}">Review</button>` : ''}</td></tr>
     <tr data-rev-row="${i}" hidden><td colspan="8" style="background:var(--accent-soft)"></td></tr>`).join('') || '<tr><td colspan="8" class="muted" style="padding:28px;text-align:center">No exceptions match these filters.</td></tr>'}
@@ -1116,7 +1124,7 @@ route('/exceptions', async () => {
     <section class="card"><h2>Repeat exceptions</h2><p class="small muted" style="margin-top:0">Machines with 3 or more exceptions in the period (not counting auto-closed).</p>
       ${repeats.map((r) => `<a class="list-item" href="#/machine/${encodeURIComponent(r.id)}" style="text-decoration:none;color:inherit"><div style="flex:1"><b>${esc(r.id)}</b> · ${esc(r.name)}<div class="small muted">${esc(r.dept || '')}</div></div><span class="tile"><span class="n t-warn" style="font-size:24px">${r.n}×</span></span></a>`).join('') || '<p class="muted">None.</p>'}</section>
   </div>`;
-  app.innerHTML = officeShell('/exceptions', body, needs.length);
+  app.innerHTML = officeShell('/exceptions', body, needs.length); wirePhotos();
   $$('#ef select').forEach((s) => s.addEventListener('change', () => {
     const p = new URLSearchParams(formData($('#ef')));
     location.hash = '#/exceptions?' + p;
@@ -1161,6 +1169,53 @@ route('/exceptions', async () => {
 });
 
 
+
+// ---------------------------------------------------------------- failed-item photos
+// Optional pictures a worker takes when a check item fails. Kept in a private bucket;
+// the paths are stored on the failed item in inspections.answers (photos: [...]).
+const PHOTO_BUCKET = 'check-photos';
+const PHOTO_MAX = 3;
+const photosOf = (x) => (Array.isArray(x && x.photos) ? x.photos : []);
+// Placeholder that wirePhotos() fills with thumbnails (each opens the full picture in a new tab).
+const photoSlot = (paths) => (paths && paths.length ? `<div class="phs" data-ph="${esc(JSON.stringify(paths))}"><span class="tiny muted">Loading ${paths.length} photo${paths.length > 1 ? 's' : ''}…</span></div>` : '');
+async function signPhotos(paths) {
+  const uniq = [...new Set(paths)];
+  const map = {};
+  for (let i = 0; i < uniq.length; i += 100) {
+    const { data, error } = await sb.storage.from(PHOTO_BUCKET).createSignedUrls(uniq.slice(i, i + 100), 3600);
+    if (error) throw error;
+    (data || []).forEach((d) => { if (d.signedUrl) map[d.path] = d.signedUrl; });
+  }
+  return map;
+}
+async function wirePhotos(root) {
+  const slots = $$('.phs[data-ph]', root || document);
+  if (!slots.length) return;
+  const all = slots.flatMap((s) => JSON.parse(s.dataset.ph));
+  let map = {};
+  try { map = await signPhotos(all); } catch (e) { slots.forEach((s) => { s.innerHTML = '<span class="tiny t-bad">Photos could not be loaded.</span>'; }); return; }
+  slots.forEach((s) => {
+    s.innerHTML = JSON.parse(s.dataset.ph).map((p, i) => (map[p] ? `<a href="${esc(map[p])}" target="_blank" rel="noopener" title="Open photo ${i + 1}"><img src="${esc(map[p])}" alt="Photo ${i + 1} of the failed item" loading="lazy"></a>` : '<span class="tiny muted">Photo missing</span>')).join('');
+    s.removeAttribute('data-ph');
+  });
+}
+// Shrink a camera picture before upload (tablet photos are several MB).
+function shrinkPhoto(file, maxSide = 1600) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const k = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      c.toBlob((b) => (b ? resolve(b) : reject(new Error('Could not read that picture'))), 'image/jpeg', 0.82);
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('That file is not a picture this tablet can read')); };
+    img.src = url;
+  });
+}
 
 // ---------------------------------------------------------------- manual pages
 const MANUAL_BUCKET = 'manuals';
@@ -1291,7 +1346,7 @@ route('/reports/completed', async () => {
     ${sel('result', [['', 'Any result'], ['pass', 'Pass'], ['fail', 'Failed item']], f.result, 'Result')}
   </form>
   ${r.data.length >= LIMIT ? `<p class="notice">Showing the most recent ${LIMIT} records. Narrow the dates to see the rest.</p>` : ''}
-  <section class="card flush"><div class="tablewrap"><table><thead><tr><th>Done</th><th>Machine</th><th>Check</th><th>Frequency</th><th>By</th><th>Result</th><th>Notes</th></tr></thead><tbody>
+  <section class="card flush"><div class="tablewrap sticky"><table><thead><tr><th>Done</th><th>Machine</th><th>Check</th><th>Frequency</th><th>By</th><th>Result</th><th>Notes</th></tr></thead><tbody>
   ${rows.map((x) => `<tr><td style="white-space:nowrap">${esc(fmtTime(x.performed_at))}</td>
     <td><a class="tag" href="#/machine/${encodeURIComponent(x.asset_id)}" style="text-decoration:none">${esc(x.asset_id)}</a><div class="tiny muted">${esc(x.a.name || '')}</div></td>
     <td>${esc(x.c.title || '')}<div class="tiny muted">${esc(x.c.doc_id || '')} · rev ${esc(x.revision ?? '')}</div></td>
@@ -1428,25 +1483,34 @@ route('/reports/checks', async () => {
   </section>
   ${noAnsTxt ? `<p class="notice">${esc(noAnsTxt)}</p>` : ''}
   ${groups.map((g) => `<section class="card flush"><div style="padding:18px 22px 6px"><h2 style="margin:0">${esc(g.name)}</h2><p class="small muted" style="margin:4px 0 0">${g.done} done${g.fail ? ` · <span class="t-bad">${g.fail} with a failed item</span>` : ''}${g.skipped ? ` · ${g.skipped} skipped` : ''}${g.missed ? ` · <span class="t-bad">${g.missed} missed</span>` : ''}${g.due ? ` · ${g.due} due now` : ''}</p></div>
-    <div class="tablewrap"><table><thead><tr><th>Date</th><th>Machine</th><th>Check</th><th>Period</th><th>Status</th><th>By</th><th>Details</th></tr></thead><tbody>
+    <div class="tablewrap sticky"><table><thead><tr><th>Date</th><th>Machine</th><th>Check</th><th>Period</th><th>Status</th><th>By</th><th>Details</th></tr></thead><tbody>
     ${g.rs.map((r) => `<tr><td style="white-space:nowrap">${r.at && r.kind !== 'missed' ? esc(fmtTime(r.at)) : esc(fmtDate(r.date))}</td><td>${machineCell(r)}</td>
       <td>${esc(r.c.title || '')}<div class="tiny muted">${esc(r.c.doc_id || '')}${r.rev != null ? ' · rev ' + esc(r.rev) : ''}</div></td><td class="small">${esc(periodTxt(r))}</td>
-      <td>${chip(CH_STATUS[r.kind][0], CH_STATUS[r.kind][1])}</td><td class="small">${esc(r.by)}</td><td class="small" style="max-width:420px"><div style="white-space:pre-line">${esc(r.detail || '')}</div>${(r.corr || []).map((c) => `<div class="small" style="margin-top:6px;padding:6px 8px;background:var(--warn-bg);border-radius:6px"><b>Correction</b> by ${esc(c.corrected_by)}, ${esc(fmtTime(c.created_at))}: ${esc(c.reason)}</div>`).join('')}${r.answers && r.answers.length ? `<details style="margin-top:4px"><summary class="small">${r.answers.length} item${r.answers.length === 1 ? '' : 's'} · show answers</summary><table style="margin-top:6px"><tbody>${r.answers.map((y) => `<tr><td style="width:30px">${esc(y.seq)}</td><td>${esc(y.prompt)}${y.criteria ? `<div class="tiny muted">${esc(y.criteria)}</div>` : ''}${y.note ? `<div class="small t-bad">${esc(y.note)}</div>` : ''}</td><td style="width:70px;font-weight:700" class="${y.answer === 'no' ? 't-bad' : 't-ok'}">${esc(ansText(y))}</td></tr>`).join('')}</tbody></table></details>` : ''}</td></tr>`).join('')}
+      <td>${chip(CH_STATUS[r.kind][0], CH_STATUS[r.kind][1])}</td><td class="small">${esc(r.by)}</td><td class="small" style="max-width:420px"><div style="white-space:pre-line">${esc(r.detail || '')}</div>${(r.corr || []).map((c) => `<div class="small" style="margin-top:6px;padding:6px 8px;background:var(--warn-bg);border-radius:6px"><b>Correction</b> by ${esc(c.corrected_by)}, ${esc(fmtTime(c.created_at))}: ${esc(c.reason)}</div>`).join('')}${r.answers && r.answers.length ? `<details style="margin-top:4px"><summary class="small">${r.answers.length} item${r.answers.length === 1 ? '' : 's'} · show answers</summary><table style="margin-top:6px"><tbody>${r.answers.map((y) => `<tr><td style="width:30px">${esc(y.seq)}</td><td>${esc(y.prompt)}${y.criteria ? `<div class="tiny muted">${esc(y.criteria)}</div>` : ''}${y.note ? `<div class="small t-bad">${esc(y.note)}</div>` : ''}${photoSlot(photosOf(y))}</td><td style="width:70px;font-weight:700" class="${y.answer === 'no' ? 't-bad' : 't-ok'}">${esc(ansText(y))}</td></tr>`).join('')}</tbody></table></details>` : ''}</td></tr>`).join('')}
     </tbody></table></div></section>`).join('') || '<section class="card"><p class="muted" style="margin:0">No checks were done, skipped or missed in this date range.</p></section>'}`;
-  app.innerHTML = officeShell(shellKey, body);
+  app.innerHTML = officeShell(shellKey, body); wirePhotos();
   wire();
 
-  $('#pdf').addEventListener('click', () => {
+  $('#pdf').addEventListener('click', async () => {
+    // Failed-item photos are printed small under their answer. Sign their links first;
+    // open the tab now, while the click still counts, so pop-up blockers allow it.
+    const phPaths = f.detail !== 'summary' ? groups.flatMap((g) => g.rs).flatMap((r) => (r.answers || []).flatMap(photosOf)) : [];
+    let phUrl = {};
+    if (phPaths.length) {
+      if (!pendingPrintWin || pendingPrintWin.closed) { pendingPrintWin = window.open('', '_blank'); if (pendingPrintWin) pendingPrintWin.document.write('<p style="font:16px Arial;padding:24px">Building the report…</p>'); }
+      try { phUrl = await signPhotos(phPaths); } catch (err) { toast('Photos could not be added to the PDF: ' + errMsg(err), true); }
+    }
+    const pPhotos = (y) => { const ps = photosOf(y); return ps.length ? `<div class="pph">${ps.map((p) => (phUrl[p] ? `<img src="${esc(phUrl[p])}" alt="">` : '')).join('')}${ps.some((p) => !phUrl[p]) ? `<span class="muted">${ps.length} photo${ps.length > 1 ? 's' : ''} on the site</span>` : ''}</div>` : ''; };
     const pStatus = (r) => `<span class="${CH_STATUS[r.kind][2]}">${CH_STATUS[r.kind][0]}</span>`;
     const pDate = (r) => esc(r.at && r.kind !== 'missed' ? fmtTime(r.at) : fmtDate(r.date));
     const pDetail = (r) => esc([r.detail, corrTxt(r)].filter(Boolean).join('\n')).replace(/\n/g, '<br>');
     const full = f.detail !== 'summary';
-    const aTable = (r) => `<table class="ans"><thead><tr><th style="width:24px">#</th><th>Question</th><th style="width:28%">Acceptance criteria</th><th style="width:70px">Answer</th><th style="width:22%">Note</th></tr></thead><tbody>${r.answers.map((y) => `<tr><td>${esc(y.seq)}</td><td>${y.area ? `<span class="muted">${esc(y.area)} · </span>` : ''}${esc(y.prompt)}</td><td class="muted">${esc(y.criteria || '')}</td><td><b class="${y.answer === 'no' ? 'bad' : 'ok'}">${esc(ansText(y))}</b></td><td>${esc(y.note || '')}</td></tr>`).join('')}</tbody></table>`;
+    const aTable = (r) => `<table class="ans"><thead><tr><th style="width:24px">#</th><th>Question</th><th style="width:28%">Acceptance criteria</th><th style="width:70px">Answer</th><th style="width:22%">Note</th></tr></thead><tbody>${r.answers.map((y) => `<tr><td>${esc(y.seq)}</td><td>${y.area ? `<span class="muted">${esc(y.area)} · </span>` : ''}${esc(y.prompt)}</td><td class="muted">${esc(y.criteria || '')}</td><td><b class="${y.answer === 'no' ? 'bad' : 'ok'}">${esc(ansText(y))}</b></td><td>${esc(y.note || '')}${pPhotos(y)}</td></tr>`).join('')}</tbody></table>`;
     const gTable = (g) => `<table><thead><tr>${['Date', 'Machine', 'Checklist', 'Period', 'Status', 'By', 'Details'].map((h) => `<th>${h}</th>`).join('')}</tr></thead><tbody>${g.rs.map((r) => `<tr class="${full && r.answers && r.answers.length ? 'top' : ''}"><td>${pDate(r)}</td><td><b>${esc(r.asset_id)}</b><br><span class="muted">${esc(r.a.name || '')}</span></td>
       <td>${esc(r.c.title || '')}<br><span class="muted">${esc(r.c.doc_id || '')}${r.rev != null ? ' rev ' + esc(r.rev) : ''}</span></td><td>${esc(periodTxt(r))}</td><td><span class="${CH_STATUS[r.kind][2]}">${CH_STATUS[r.kind][0]}</span></td><td>${esc(r.by)}</td><td>${pDetail(r)}</td></tr>
       ${full && r.answers && r.answers.length ? `<tr class="sub"><td colspan="7">${aTable(r)}</td></tr>` : ''}`).join('')}</tbody></table>`;
     printReport(f.by === 'asset' ? 'Machine Maintenance History' : 'Department Maintenance History', sub + (full ? ' · every question and answer' : ''),
-      `<style>tr.top td{border-bottom:none} tr.sub{page-break-inside:auto} tr.sub>td{padding:0 6px 8px 26px;border-top:none} table.ans tr{page-break-inside:avoid} table.ans{margin:2px 0 0;font-size:8.5pt} table.ans td,table.ans th{padding:1px 6px} table.ans th{background:#F7F7F8}</style>
+      `<style>.pph{display:flex;gap:4px;flex-wrap:wrap;margin-top:3px} .pph img{height:1.1in;max-width:1.6in;object-fit:cover;border:1px solid #BFC3C8} tr.top td{border-bottom:none} tr.sub{page-break-inside:auto} tr.sub>td{padding:0 6px 8px 26px;border-top:none} table.ans tr{page-break-inside:avoid} table.ans{margin:2px 0 0;font-size:8.5pt} table.ans td,table.ans th{padding:1px 6px} table.ans th{background:#F7F7F8}</style>
       <div class="tiles"><div class="tile">Checks done<b>${tot('done')}</b></div><div class="tile">With a failed item<b>${tot('fail')}</b></div><div class="tile">Skipped<b>${tot('skipped')}</b></div><div class="tile">Missed<b>${tot('missed')}</b></div>${tot('due') ? `<div class="tile">Due now<b>${tot('due')}</b></div>` : ''}</div>`
       + (noAnsTxt ? `<p class="warn" style="font-size:11pt">${esc(noAnsTxt)}</p>` : '')
       + (groups.map((g) => `<h2>${esc(g.name)} <span class="muted" style="font-weight:400;font-size:10pt">· ${g.done} done${g.fail ? `, ${g.fail} with a failed item` : ''}${g.skipped ? `, ${g.skipped} skipped` : ''}${g.missed ? `, ${g.missed} missed` : ''}${g.due ? `, ${g.due} due now` : ''}</span></h2>` + gTable(g)).join('') || '<p>No checks were done, skipped or missed in this date range.</p>')
@@ -1493,7 +1557,8 @@ route('/reports/checks', async () => {
           row.getCell(1).numFmt = 'mmm d, yyyy';
           if (['fail', 'missed'].includes(r.kind)) row.getCell(6).font = red;
           (r.answers || []).forEach((y) => {
-            const a = ws.addRow([...base, y.seq, `${y.area ? y.area + ' · ' : ''}${y.prompt || ''}`, y.criteria || '', ansText(y), y.note || '', r.id || '']);
+            const nPh = photosOf(y).length;
+            const a = ws.addRow([...base, y.seq, `${y.area ? y.area + ' · ' : ''}${y.prompt || ''}`, y.criteria || '', ansText(y), [y.note || '', nPh ? `(${nPh} photo${nPh > 1 ? 's' : ''} on the site)` : ''].filter(Boolean).join(' '), r.id || '']);
             for (let n = 1; n <= 7; n++) a.getCell(n).font = grey;
             a.getCell(1).numFmt = 'mmm d, yyyy';
             [9, 10, 12].forEach((n) => { a.getCell(n).alignment = wrap; });
@@ -1508,7 +1573,7 @@ route('/reports/checks', async () => {
         ws.columns = [['Date', 12], ['Time', 10], ['Interval', 14], ['Machine ID', 12], ['Machine', 26], ['Department', 14], ['Checklist', 30], ['Document', 12], ['Revision', 9], ['Period start', 12], ['By', 18], ['#', 5], ['Area', 16], ['Question', 60], ['Acceptance criteria', 40], ['Answer', 12], ['OK', 6], ['Note', 40], ['Record ID', 38]].map(([header, width]) => ({ header, width }));
         styleHead(ws, 1);
         FREQ_ORDER.forEach((fr) => done.filter((r) => r.freq === fr).forEach((r) => r.answers.forEach((y) => {
-          const row = ws.addRow([xlDate(r.date), fmtClock(r.at), FREQ[fr], r.asset_id, r.a.name || '', r.a.department || '', r.c.title || '', r.c.doc_id || '', r.rev ?? '', r.period ? xlDate(r.period) : '', r.by, y.seq, y.area || '', y.prompt || '', y.criteria || '', ansText(y), y.answer === 'no' ? 'No' : 'Yes', y.note || '', r.id]);
+          const row = ws.addRow([xlDate(r.date), fmtClock(r.at), FREQ[fr], r.asset_id, r.a.name || '', r.a.department || '', r.c.title || '', r.c.doc_id || '', r.rev ?? '', r.period ? xlDate(r.period) : '', r.by, y.seq, y.area || '', y.prompt || '', y.criteria || '', ansText(y), y.answer === 'no' ? 'No' : 'Yes', [y.note || '', photosOf(y).length ? `(${photosOf(y).length} photo${photosOf(y).length > 1 ? 's' : ''} on the site)` : ''].filter(Boolean).join(' '), r.id]);
           row.getCell(1).numFmt = 'mmm d, yyyy'; row.getCell(10).numFmt = 'mmm d, yyyy'; row.getCell(14).alignment = { wrapText: true, vertical: 'top' }; row.getCell(15).alignment = { wrapText: true, vertical: 'top' };
           if (y.answer === 'no') row.getCell(17).font = { bold: true, color: { argb: 'FF991B1B' } };
         })));
@@ -2148,11 +2213,12 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
   const tabs = [['checklists', 'Checklists'], ['machines', 'Machines'], ['people', 'People'], ['holidays', 'Holidays']].concat(isAdmin() ? [['departments', 'Departments'], ['logins', 'Logins'], ['email', 'Email']] : []);
   if ((tab === 'departments' || tab === 'logins' || tab === 'email') && !isAdmin()) tab = 'checklists';
   let content = '';
+  let hol = [];
   if (tab === 'checklists') {
     const cls = await q(sb.from('checklists').select('*, checklist_items(count)').order('asset_id'));
     const withList = new Set(cls.map((c) => c.asset_id));
     content = `<div class="row" style="justify-content:space-between"><p class="muted" style="margin:0">${cls.length} checklists. ${activeAssets().filter((a) => !withList.has(a.id)).length} machines have none yet.</p><a class="btn primary" href="#/admin/checklist/new">+ New checklist</a></div>
-    <section class="card flush"><div class="tablewrap"><table><thead><tr><th>Machine</th><th>Frequency</th><th>Checklist</th><th>Revision</th><th>Approved</th><th></th></tr></thead><tbody>
+    <section class="card flush"><div class="tablewrap sticky"><table><thead><tr><th>Machine</th><th>Frequency</th><th>Checklist</th><th>Revision</th><th>Approved</th><th></th></tr></thead><tbody>
     ${cls.map((c) => `<tr><td class="tag">${esc(c.asset_id)}<div class="tiny muted" style="font-family:Inter;font-weight:400">${esc(core.assetById[c.asset_id] ? core.assetById[c.asset_id].name : '')}</div></td><td>${FREQ[c.frequency]}</td>
       <td>${esc(c.title)}<div class="tiny muted">${esc(c.doc_id)} · ${c.checklist_items[0] ? c.checklist_items[0].count : 0} items${c.active ? '' : ' · inactive'}</div></td><td>Rev ${c.revision}<div class="tiny muted">${fmtShort(c.effective_date)}</div></td>
       <td>${c.approved_by ? esc(c.approved_by) : '<span class="t-bad" style="font-weight:600">Not approved</span>'}</td><td><a class="btn sm" href="#/admin/checklist/${c.id}">Edit</a></td></tr>`).join('') || '<tr><td colspan="6" class="muted">None yet.</td></tr>'}
@@ -2161,9 +2227,9 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
     const inDept = (a, d) => d === a.department || a.shared.includes(d);
     content = `<div class="row" style="justify-content:space-between"><p class="muted" style="margin:0">${core.assets.length} machines (${core.assets.filter((a) => a.needs_review).length} flagged needs review).</p><a class="btn primary" href="#/admin/asset/new">+ Add machine</a></div>
     <section class="card"><p class="small muted" style="margin:0">Check every department each machine belongs to; it shows up in each one that's checked. Changes save as soon as you click.</p></section>
-    <section class="card flush"><div class="tablewrap"><table id="mtab"><thead><tr><th>Tag</th><th>Name</th>${core.depts.map((d) => `<th style="text-align:center;font-size:12px;white-space:normal;min-width:64px">${esc(d)}</th>`).join('')}<th>Status</th><th data-nosort></th></tr></thead><tbody>
-    ${core.assets.map((a) => `<tr><td class="tag">${esc(a.id)}</td><td>${esc(a.name)}${a.needs_review ? ' ' + chip('Needs review', 'c-acc') : ''}</td>
-      ${core.depts.map((d) => `<td data-sv="${inDept(a, d) ? 1 : 0}" style="text-align:center"><input type="checkbox" data-mdep="${esc(a.id)}" value="${esc(d)}" ${inDept(a, d) ? 'checked' : ''} aria-label="${esc(a.id)} in ${esc(d)}" style="width:20px;height:20px"></td>`).join('')}<td>${statusChip(a.status)}</td><td><a class="btn sm" href="#/admin/asset/${encodeURIComponent(a.id)}">Edit</a></td></tr>`).join('')}
+    <section class="card flush fit"><div class="tablewrap sticky"><table id="mtab" class="compact"><thead><tr><th>Tag</th><th>Name</th>${core.depts.map((d) => `<th class="dcol">${esc(d)}</th>`).join('')}<th>Status</th><th data-nosort></th></tr></thead><tbody>
+    ${core.assets.map((a) => `<tr><td class="tag">${esc(a.id)}</td><td class="nm">${esc(a.name)}${a.needs_review ? ' ' + chip('Needs review', 'c-acc') : ''}</td>
+      ${core.depts.map((d) => `<td data-sv="${inDept(a, d) ? 1 : 0}" class="dcol"><input type="checkbox" data-mdep="${esc(a.id)}" value="${esc(d)}" ${inDept(a, d) ? 'checked' : ''} aria-label="${esc(a.id)} in ${esc(d)}" title="${esc(d)}" style="width:20px;height:20px"></td>`).join('')}<td>${statusChip(a.status)}</td><td><a class="btn sm" href="#/admin/asset/${encodeURIComponent(a.id)}">Edit</a></td></tr>`).join('')}
     </tbody></table></div></section>`;
   } else if (tab === 'people') {
     const people = await q(sb.from('people').select('*').order('name'));
@@ -2194,7 +2260,7 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
       <p class="small muted" style="margin:0">To edit someone, change their employee #, name, department or job title right in the table below; it saves when you click away. They sign in with their employee number and this password. <b>tablet</b> logins only see the floor screens; <b>supervisor</b> and <b>admin</b> also get the office screens (set a supervisor's departments on the Logins tab).</p>`
         : `<div class="row"><button class="btn primary" type="submit">Add</button></div><p class="err" style="margin:0">Logins can't be created from here right now: ${esc(loginErr)}</p>`}
       </form></section>
-    <section class="card flush"><div class="tablewrap"><table id="ptab"><thead><tr><th>Employee #</th><th>Name</th><th>Department</th><th>Job title</th><th>Status</th><th>Login</th><th data-nosort></th></tr></thead><tbody>
+    <section class="card flush"><div class="tablewrap sticky"><table id="ptab"><thead><tr><th>Employee #</th><th>Name</th><th>Department</th><th>Job title</th><th>Status</th><th>Login</th><th data-nosort></th></tr></thead><tbody>
     ${people.map((p) => `<tr><td data-sv="${esc(p.employee_number || '')}"><input data-pnum="${p.id}" value="${esc(p.employee_number || '')}" aria-label="Employee number for ${esc(p.name)}" style="max-width:110px"></td><td data-sv="${esc(p.name)}"><input data-pnm="${p.id}" value="${esc(p.name)}" required aria-label="Name for ${esc(p.name)}" style="font-weight:600;min-width:180px"></td>
       <td data-sv="${esc(p.department || '')}"><select data-pdept="${p.id}" aria-label="Department for ${esc(p.name)}"><option value="">—</option>${core.depts.map((d) => `<option ${d === p.department ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select></td>
       <td data-sv="${esc(p.role_label || '')}"><input data-prl="${p.id}" value="${esc(p.role_label || '')}" aria-label="Job title for ${esc(p.name)}" style="max-width:140px"></td>
@@ -2203,11 +2269,12 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
       <td class="row" style="gap:6px">${!p.confirmed ? `<button class="btn sm" data-pconf="${p.id}">Confirm</button>` : ''}<button class="btn sm" data-pact="${p.id}" data-on="${p.active ? 0 : 1}">${p.active ? 'Deactivate' : 'Activate'}</button></td></tr>`).join('') || '<tr><td colspan="7" class="muted">No people yet. Add each employee with their employee number. Deactivate (never delete) anyone who leaves: they cannot sign in, and their history stays.</td></tr>'}
     </tbody></table></div></section>`;
   } else if (tab === 'holidays') {
-    const hol = await q(sb.from('holidays').select('*').order('day', { ascending: false }));
-    content = `<section class="card"><h2>Shop holidays</h2><p class="small muted">Daily checks aren't due on weekends or these days, so they won't show up as missed.</p>
+    hol = await q(sb.from('holidays').select('*').order('day', { ascending: false }));
+    content = `<section class="card"><h2>Shop holidays</h2><p class="small muted">Daily checks aren't due on weekends or these days, so they won't show up as missed, and the exception email isn't sent.</p>
+      <p class="small" style="margin:0 0 12px"><b>Every year, automatically:</b> New Year's Day, Good Friday, Memorial Day, Independence Day, Labor Day, Thanksgiving and the day after, and Christmas Day. One that falls on a Saturday is taken the Friday before; on a Sunday, the Monday after. The site fills in this year and the next two. Add any extra days off (like Christmas Eve) below.</p>
       <form id="hf" class="row" style="align-items:flex-end"><label>Date<input type="date" name="day" required></label><label style="flex:1 1 220px">Name<input name="name" required placeholder="e.g. Thanksgiving"></label><button class="btn primary" type="submit">Add</button></form></section>
-    <section class="card flush"><div class="tablewrap"><table><thead><tr><th>Date</th><th>Holiday</th><th></th></tr></thead><tbody>
-    ${hol.map((h) => `<tr><td>${fmtDate(h.day)}</td><td>${esc(h.name)}</td><td><button class="btn sm danger" data-hdel="${h.day}">Remove</button></td></tr>`).join('') || '<tr><td colspan="3" class="muted">None yet.</td></tr>'}</tbody></table></div></section>`;
+    <section class="card flush"><div class="tablewrap sticky"><table><thead><tr><th>Date</th><th>Holiday</th><th>Added by</th><th></th></tr></thead><tbody>
+    ${hol.map((h) => `<tr><td>${fmtDate(h.day)} <span class="tiny muted">${new Date(h.day + 'T12:00').toLocaleDateString('en-US', { weekday: 'short' })}</span></td><td>${esc(h.name)}</td><td>${h.source === 'rule' ? chip('Every year', 'c-info') : chip('Added by hand', 'c-grey')}</td><td>${h.source === 'rule' ? '' : `<button class="btn sm danger" data-hdel="${h.day}">Remove</button>`}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">None yet.</td></tr>'}</tbody></table></div></section>`;
   } else if (tab === 'departments') {
     const [drows, dppl, dprofs] = await Promise.all([
       q(sb.from('departments').select('*').order('sort').order('name')),
@@ -2222,7 +2289,7 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
     });
     content = `<section class="card"><h2>Add a department</h2><p class="small muted">Departments show up in the machine, people and supervisor-login dropdowns. Lower order numbers list first. Renaming carries over to every machine, person and supervisor login that uses it.</p>
       <form id="df" class="row" style="align-items:flex-end"><label style="flex:1 1 220px">Name<input name="name" required maxlength="60" placeholder="e.g. Shipping"></label><label style="width:110px">Order<input type="number" name="sort" step="1" value="${(drows.reduce((m, d) => Math.max(m, d.sort || 0), 0)) + 10}"></label><button class="btn primary" type="submit">Add</button></form></section>
-    <section class="card flush"><div class="tablewrap"><table id="dtab"><thead><tr><th>Name</th><th>Order</th><th>Machines (owner)</th><th>Also used by</th><th>People</th><th>Supervisors</th><th data-nosort></th></tr></thead><tbody>
+    <section class="card flush"><div class="tablewrap sticky"><table id="dtab"><thead><tr><th>Name</th><th>Order</th><th>Machines (owner)</th><th>Also used by</th><th>People</th><th>Supervisors</th><th data-nosort></th></tr></thead><tbody>
     ${drows.map((d) => { const c = cnt(d.name); return `<tr><td data-sv="${esc(d.name)}"><input data-dname="${esc(d.name)}" value="${esc(d.name)}" maxlength="60" aria-label="Department name" style="min-width:180px"></td>
       <td data-sv="${d.sort}"><input type="number" step="1" data-dsort="${esc(d.name)}" value="${d.sort}" aria-label="Order" style="width:80px"></td>
       <td data-sv="${c.own}">${c.own}</td><td data-sv="${c.shared}">${c.shared}</td><td data-sv="${c.people}">${c.people}</td><td data-sv="${c.sups}">${c.sups}</td>
@@ -2249,7 +2316,7 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
     };
     const groups = [['admin', 'Admins'], ['supervisor', 'Supervisors'], ['tablet', 'Tablet']];
     content = `<section class="card"><p class="small muted" style="margin-top:0">Add people and their logins on the <a href="#/admin/people">People</a> tab (Create login / Reset password). Change a login's role, departments and email here. Everything = every department. Maintenance includes its biweekly-and-longer checks in every department. Whatever is ticked is what the person sees and what their exception email covers. Nothing ticked = nothing, and no email. Admins still see everything on the site. Tablet logins only use the tablet screens and get no email. To stop someone signing in, deactivate them on People.</p></section>
-    <section class="card flush"><div class="tablewrap"><table id="ltab"><thead><tr><th>Login</th><th>Name</th><th data-nosort>Role</th><th data-nosort>Departments</th><th>Email address</th><th data-nosort></th></tr></thead>
+    <section class="card flush"><div class="tablewrap sticky"><table id="ltab"><thead><tr><th>Login</th><th>Name</th><th data-nosort>Role</th><th data-nosort>Departments</th><th>Email address</th><th data-nosort></th></tr></thead>
     ${groups.map(([r, label]) => { const list = profs.filter((p) => p.role === r).sort((a, b) => nm(a).localeCompare(nm(b))); return list.length ? `<tbody><tr class="grp"><td colspan="6" class="small muted" style="background:var(--grey-bg);font-weight:700">${label} (${list.length})</td></tr>${list.map(row).join('')}</tbody>` : ''; }).join('')}
     </table></div></section>`;
   } else if (tab === 'email') {
@@ -2282,7 +2349,7 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
         <button class="btn" id="es-testmail">Send a test email</button>
         <label class="row" style="flex-direction:row;gap:6px;align-items:center;margin:0"><select id="es-pv" aria-label="Whose report to preview">${profs.map((p) => `<option value="${p.user_id}" ${p.user_id === session.user.id ? 'selected' : ''}>${esc(nm(p))}</option>`).join('')}</select><button class="btn" id="es-preview">Preview their report</button></label></div>
       <p class="small muted" style="margin:8px 0 0">Test emails and previews go to the test address, or to your own email (set on the Logins tab) if there isn't one${me.email ? ` (${esc(me.email)})` : ''}. A preview shows that person's report as of right now and goes only to you.</p></section>
-    <section class="card flush"><div style="padding:16px 22px 4px"><h2 style="margin:0">Recent emails</h2></div><div class="tablewrap"><table><thead><tr><th>When</th><th>What</th><th>To</th><th>Subject</th><th>Result</th></tr></thead><tbody>
+    <section class="card flush"><div style="padding:16px 22px 4px"><h2 style="margin:0">Recent emails</h2></div><div class="tablewrap sticky"><table><thead><tr><th>When</th><th>What</th><th>To</th><th>Subject</th><th>Result</th></tr></thead><tbody>
     ${logRows.filter((l) => l.to_address || l.status !== 'nothing_to_send' || l.kind === 'digest').map((l) => `<tr><td class="small">${esc(fmtTime(l.created_at))}</td><td class="small">${esc(KD[l.kind] || l.kind)}</td><td class="small">${esc(l.to_address || '—')}${l.intended_for && l.intended_for !== l.to_address ? `<div class="tiny muted">for ${esc(l.intended_for)}</div>` : ''}</td><td class="small">${esc(l.subject || '')}</td><td class="small">${chip(...(ST[l.status] || [l.status, 'c-grey']))}${l.error ? `<div class="tiny t-bad">${esc(l.error)}</div>` : ''}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">Nothing sent yet.</td></tr>'}</tbody></table></div></section>`;
   }
   app.innerHTML = officeShell('/admin', `<div class="head"><h1>Admin</h1></div>
@@ -2330,7 +2397,7 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
   if (tab === 'holidays') {
     $('#hf').addEventListener('submit', (e) => {
       e.preventDefault(); const f = formData(e.target);
-      busy($('button', e.target), async () => { await q(sb.from('holidays').upsert({ day: f.day, name: f.name })); toast('Added'); render(); });
+      busy($('button', e.target), async () => { if (hol.some((h) => h.day === f.day && h.source === 'rule')) { toast(`${fmtDate(f.day)} is already a holiday every year.`, true); return; } await q(sb.from('holidays').upsert({ day: f.day, name: f.name, source: 'manual' })); toast('Added'); render(); });
     });
     $$('[data-hdel]').forEach((b) => b.addEventListener('click', () => busy(b, async () => { await q(sb.from('holidays').delete().eq('day', b.dataset.hdel)); render(); })));
   }
@@ -2455,6 +2522,12 @@ route('/admin/checklist/(new|[0-9a-f-]{36})', async (cid) => {
     if (!c) throw new Error('Checklist not found');
     items = await q(sb.from('checklist_items').select('*').eq('checklist_id', cid).order('seq'));
   }
+  // Approvers: active people with an admin login, shown as "employee # – name".
+  const [adminProfs, apPeople] = await Promise.all([q(sb.from('profiles').select('login_id,display_name').eq('role', 'admin')), q(sb.from('people').select('name,employee_number,active'))]);
+  const approvers = adminProfs.map((pr) => {
+    const per = apPeople.find((x) => x.employee_number && x.employee_number.toLowerCase() === String(pr.login_id || '').toLowerCase());
+    return per && per.active === false ? null : { num: per ? per.employee_number : (pr.login_id || ''), name: per ? per.name : pr.display_name };
+  }).filter((x) => x && x.name).sort((x, y) => x.name.localeCompare(y.name));
   const draw = () => {
     $('#items').innerHTML = items.map((it, i) => `<div class="qitem" style="gap:8px"><div class="row" style="justify-content:space-between"><b>Item ${i + 1}</b>
       <div class="row" style="gap:6px"><button type="button" class="btn sm" data-up="${i}" ${i === 0 ? 'disabled' : ''} aria-label="Move item ${i + 1} up">↑</button><button type="button" class="btn sm" data-down="${i}" ${i === items.length - 1 ? 'disabled' : ''} aria-label="Move item ${i + 1} down">↓</button><button type="button" class="btn sm danger" data-del="${i}" aria-label="Remove item ${i + 1}">Remove</button></div></div>
@@ -2487,8 +2560,8 @@ route('/admin/checklist/(new|[0-9a-f-]{36})', async (cid) => {
     <section class="stack"><h2>Items</h2><div id="items" class="stack"></div><button type="button" class="btn" id="add" style="align-self:flex-start">+ Add item</button></section>
     <section class="card grid g2">
       <label>What changed and why${isNew ? '' : ' (required)'}<input name="change_note" ${isNew ? '' : 'required'} placeholder="${isNew ? 'First issue' : 'e.g. Added chiller temperature check'}"></label>
-      <label>Approved by<input name="approved_by" value="" placeholder="Leave blank to save as a draft"></label>
-      <p class="small muted" style="grid-column:1/-1;margin:0">ISO 9001: a checklist without an approver shows as "Not approved". Each save is kept as a revision with today's date.</p>
+      <label>Approved by<select name="approved_by"><option value="">Not approved yet (save as a draft)</option>${approvers.map((x) => `<option value="${esc(x.name)}">${esc(x.num ? x.num + ' – ' : '')}${esc(x.name)}</option>`).join('')}</select></label>
+      <p class="small muted" style="grid-column:1/-1;margin:0">ISO 9001: a checklist without an approver shows as "Not approved". Only admins are in the Approved by list. Each save is kept as a revision with today's date.</p>
     </section>
     <div class="row"><button class="btn primary" type="submit">Save ${isNew ? 'checklist' : 'as Rev ' + (c.revision + 1)}</button><a class="btn" href="#/admin/checklists">Cancel</a></div>
   </form>`, await exceptionBadge());
@@ -3051,7 +3124,7 @@ route('/m/([^/?]+)', async (id) => {
   const body = `
   <div class="stack" style="gap:6px"><div class="row"><h1>${esc(a.id)} · ${esc(a.name)}${clipIcon(a)}</h1>${statusChip(a.status)}</div>
     <span class="muted">${esc([a.department, ...(a.shared.length ? ['shared with ' + a.shared.join(', ')] : [])].filter(Boolean).join(' · '))}</span></div>
-  ${a.status === 'down' ? '<div class="err"><b>This machine is marked Down.</b> Checks can still be logged, or skipped with "Machine is down".</div>' : ''}
+  ${a.status === 'down' ? '<div class="err"><b>This machine is marked Down, so no checks are due.</b> Days it is down never count as missed. Checks can still be logged if needed. When it is fixed, set it back to Running and the normal schedule picks up.</div>' : ''}
   <section class="stack"><h2>Checklists</h2>
   ${a.checks.length ? a.checks.map((c) => `<div class="qitem"><div class="row" style="justify-content:space-between">
       <div class="stack" style="gap:4px"><div class="row" style="gap:10px"><b style="font-size:17px">${FREQ[c.frequency]}</b>${checkStateChip(c)}${c.approved_by ? '' : chip('Draft – not approved', 'c-grey')}</div>
@@ -3086,6 +3159,7 @@ route('/m/([^/?]+)/check/([0-9a-f-]{36})', async (id, cid) => {
   if (!a || !cl) throw new Error('Checklist not found');
   if (a.isSSI) { location.replace('#/safety/' + cid); return; }
   const ans = {}; // seq -> {answer, note}
+  const pics = {}; // seq -> [{blob, url}] optional photos for a failed item
   const w = getWorker();
   const body = `
   <div class="stack" style="gap:6px"><span class="small muted">${esc(a.id)} · ${esc(a.name)}</span><h1>${esc(cl.title)}</h1>
@@ -3097,7 +3171,8 @@ route('/m/([^/?]+)/check/([0-9a-f-]{36})', async (id, cid) => {
       ${it.input_type === 'number'
         ? `<div class="numin"><input type="number" inputmode="decimal" step="any" data-num aria-label="Item ${it.seq} reading"><span class="unit">${esc(it.unit || '')}</span></div>`
         : `<div class="yn" role="group" aria-label="Item ${it.seq}"><button type="button" class="yes" data-a="yes" aria-pressed="false">Yes</button><button type="button" class="no" data-a="no" aria-pressed="false">No</button></div>`}</div>
-      <label class="t-bad" data-note hidden style="padding-left:36px">${it.input_type === 'number' ? 'Reading is outside the range. What did you find? (required)' : 'What did you find? (required)'}<textarea rows="2" style="font-weight:400;color:var(--ink)"></textarea></label></div>`).join('')}
+      <label class="t-bad" data-note hidden style="padding-left:36px">${it.input_type === 'number' ? 'Reading is outside the range. What did you find? (required)' : 'What did you find? (required)'}<textarea rows="2" style="font-weight:400;color:var(--ink)"></textarea></label>
+      <div data-photo hidden style="padding-left:36px" class="stack"><div class="row" style="gap:10px;align-items:center"><label class="btn" style="height:52px;cursor:pointer">📷 Add a photo<input type="file" accept="image/*" data-pfile hidden></label><span class="small muted">Optional, up to ${PHOTO_MAX}. Shows the supervisor what's wrong.</span></div><div class="phprev" data-pprev></div></div></div>`).join('')}
     <label>Other notes (optional)<textarea name="notes" rows="2"></textarea></label>
     <p class="small muted" style="margin:0">Submitting as <b>${esc(w.name)}</b></p>
     <button class="btn primary big" type="submit" id="sub" disabled>Submit check</button>
@@ -3115,6 +3190,25 @@ route('/m/([^/?]+)/check/([0-9a-f-]{36})', async (id, cid) => {
   }));
   $$('[data-item]').forEach((box) => {
     const seq = Number(box.dataset.item);
+    const ph = $('[data-photo]', box);
+    const drawPics = () => {
+      const list = pics[seq] || [];
+      $('[data-pprev]', box).innerHTML = list.map((p, i) => `<span class="phthumb"><img src="${p.url}" alt="Photo ${i + 1}"><button type="button" data-prm="${i}" aria-label="Remove photo ${i + 1}">×</button></span>`).join('');
+      $('label.btn', ph).style.display = list.length >= PHOTO_MAX ? 'none' : '';
+      $$('[data-prm]', box).forEach((b) => b.addEventListener('click', () => { const [gone] = list.splice(+b.dataset.prm, 1); URL.revokeObjectURL(gone.url); drawPics(); }));
+    };
+    $('[data-pfile]', box).addEventListener('change', async (e) => {
+      const file = e.target.files && e.target.files[0];
+      e.target.value = '';
+      if (!file) return;
+      try {
+        const blob = await shrinkPhoto(file);
+        (pics[seq] = pics[seq] || []).push({ blob, url: URL.createObjectURL(blob) });
+        drawPics();
+      } catch (err) { toast(errMsg(err), true); }
+    });
+    // The photo area follows the note: shown only while the item is failing.
+    new MutationObserver(() => { ph.hidden = $('[data-note]', box).hidden; }).observe($('[data-note]', box), { attributes: true, attributeFilter: ['hidden'] });
     $$('[data-a]', box).forEach((b) => b.addEventListener('click', () => {
       const v = b.dataset.a;
       $$('[data-a]', box).forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
@@ -3154,6 +3248,18 @@ route('/m/([^/?]+)/check/([0-9a-f-]{36})', async (id, cid) => {
     busy($('#sub'), async () => {
       const worker = getWorker();
       if (!worker) { location.hash = '#/floor'; return; }
+      // Upload photos for items that are still failing; photos on items changed back to a pass are dropped.
+      for (const x of failed) {
+        const list = pics[x.seq] || [];
+        if (!list.length) continue;
+        x.photos = [];
+        for (const p of list) {
+          const path = `${id}/${shopToday()}/${crypto.randomUUID()}.jpg`;
+          const { error } = await sb.storage.from(PHOTO_BUCKET).upload(path, p.blob, { contentType: 'image/jpeg', upsert: false });
+          if (error) throw new Error('A photo did not upload (' + errMsg(error) + '). Check the connection and press Submit again.');
+          x.photos.push(path);
+        }
+      }
       await q(sb.from('inspections').insert({ checklist_id: cid, performed_by: worker.name, result: failed.length ? 'fail' : 'pass', answers, notes: formData(e.target).notes || '' }));
       if (!failed.length) { doneScreen(id, `${FREQ[cl.frequency]} check saved. All ${answers.length} items passed.`); return; }
       // Something failed: ask if the machine can still run
