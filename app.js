@@ -6,7 +6,8 @@
 
 const CFG = window.FUSE_CONFIG || {};
 const TZ = CFG.timeZone || 'America/New_York';
-const IDLE_MS = (CFG.idleMinutes || 10) * 60000;
+const IDLE_MS = (CFG.idleMinutes || 5) * 60000;
+const IDLE_WARN_MS = Math.min((CFG.idleWarnSeconds ?? 60) * 1000, IDLE_MS);
 const sb = window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey);
 const app = document.getElementById('app');
 
@@ -223,16 +224,61 @@ function isFloorRoute(p) { p = p || currentPath(); return p.startsWith('/floor')
 // Tablet logins can only use the tablet screens (checks, machine list, shop map).
 const tabletAllowed = (p) => isFloorRoute(p) || p === '/map';
 
-function touch() { lastActivity = Date.now(); }
-['pointerdown', 'keydown', 'touchstart'].forEach((ev) => window.addEventListener(ev, touch, { passive: true }));
 // Tablet logins sign themselves out after a period with no use, so the next person signs in as themselves.
-setInterval(async () => {
-  if (session && profile && profile.role === 'tablet' && Date.now() - lastActivity > IDLE_MS) {
-    await sb.auth.signOut();
-    session = null; profile = null; location.hash = '#/'; render();
-    toast('Signed out for inactivity.');
+// A "Still there?" countdown shows first; any tap or keypress keeps them signed in.
+// The last-use time is kept in localStorage so reloading the page does not restart the clock.
+const AKEY = 'fuse.lastActivity';
+let lastSaved = 0, idleDlg = null, signingOut = false;
+try { const v = Number(localStorage.getItem(AKEY)); if (v > 0 && v < Date.now()) lastActivity = v; } catch (e) { /* storage off */ }
+function touch() {
+  lastActivity = Date.now();
+  if (lastActivity - lastSaved > 5000) { lastSaved = lastActivity; try { localStorage.setItem(AKEY, String(lastActivity)); } catch (e) { /* storage off */ } }
+}
+['pointerdown', 'keydown', 'touchstart'].forEach((ev) => window.addEventListener(ev, touch, { passive: true, capture: true }));
+const isTabletLogin = () => !!(session && profile && profile.role === 'tablet');
+function closeIdleWarning() {
+  const d = idleDlg; idleDlg = null;
+  if (d) { if (d.open) d.close(); d.remove(); }
+}
+function showIdleWarning() {
+  idleDlg = document.createElement('dialog');
+  idleDlg.className = 'idledlg';
+  idleDlg.setAttribute('aria-labelledby', 'idleTitle');
+  idleDlg.innerHTML = `<h2 id="idleTitle">Still there?</h2>
+    <p>You'll be signed out in <b class="idlesecs" aria-live="polite"></b> seconds because the tablet hasn't been used.</p>
+    <p class="small muted">Anything not yet submitted will be lost.</p>
+    <button type="button" class="btn primary big" data-stay>Keep me signed in</button>`;
+  // Any tap on the warning (button or the dimmed area around it) keeps them signed in. It closes on the
+  // click, not the finger-down, so the same tap can't land on a checklist button underneath.
+  idleDlg.addEventListener('click', () => { touch(); closeIdleWarning(); });
+  idleDlg.addEventListener('cancel', (e) => { e.preventDefault(); touch(); closeIdleWarning(); });
+  document.body.appendChild(idleDlg);
+  idleDlg.showModal();
+}
+async function idleSignOut() {
+  if (signingOut) return;
+  signingOut = true;
+  closeIdleWarning();
+  $$('dialog[open]').forEach((d) => d.close());
+  try { await sb.auth.signOut(); } catch (e) { /* signed out locally anyway */ }
+  session = null; profile = null; person = null;
+  lastActivity = Date.now();
+  signingOut = false;
+  location.hash = '#/'; render();
+  toast('Signed out for inactivity.');
+}
+setInterval(() => {
+  if (!isTabletLogin()) { if (idleDlg) closeIdleWarning(); return; }
+  const idle = Date.now() - lastActivity;
+  if (idle >= IDLE_MS) { idleSignOut(); return; }
+  if (idle >= IDLE_MS - IDLE_WARN_MS) {
+    if (!idleDlg) showIdleWarning();
+    const n = $('.idlesecs', idleDlg);
+    if (n) n.textContent = Math.max(1, Math.ceil((IDLE_MS - idle) / 1000));
   }
-}, 20000);
+}, 1000);
+// A key press on a keyboard-equipped tablet also dismisses the warning (Escape is handled by 'cancel').
+window.addEventListener('keydown', (e) => { if (idleDlg && e.key !== 'Escape') closeIdleWarning(); });
 const tabletDept = () => localStorage.getItem(DKEY) || '';
 
 // ------------------------------------------------------------------ data
@@ -393,6 +439,7 @@ function renderLogin(notice) {
       const { data, error } = await sb.auth.signInWithPassword({ email: String(f.email).trim().includes('@') ? String(f.email).trim() : String(f.email).trim().toLowerCase() + '@' + (window.FUSE_CONFIG.loginDomain || 'fuse.example.com'), password: f.password });
       if (error) throw error;
       session = data.session; profile = null;
+      touch();
       await render();
     });
   });

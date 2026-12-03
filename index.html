@@ -116,6 +116,11 @@ details>summary{cursor:pointer}
 .qitem .q{display:flex;flex-wrap:wrap;gap:14px 20px;align-items:center}
 .qitem .q .txt{flex:1 1 320px;display:flex;gap:12px}
 .mpbtn{align-self:flex-start;margin-top:8px}
+.idledlg{border:0;border-radius:14px;padding:28px;width:min(440px,92vw);text-align:center}
+.idledlg::backdrop{background:rgba(0,0,0,.55)}
+.idledlg h2{margin:0 0 10px}
+.idledlg .idlesecs{font-size:1.3em;color:var(--accent-dark)}
+.idledlg .btn{width:100%;margin-top:12px}
 .mpdlg{border:0;border-radius:14px;padding:0;width:min(960px,96vw);max-height:94vh;flex-direction:column;overflow:hidden}
 .mpdlg[open]{display:flex}
 .mpdlg::backdrop{background:rgba(0,0,0,.55)}
