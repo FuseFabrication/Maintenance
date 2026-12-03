@@ -7,6 +7,8 @@
 //   preview – admin: build one person's report right now and send it only to the admin (or the test address).
 //   self_inspection – Monday due notice / reminder for the Monthly OSHA Self-Inspection (scheduler, every 15 min on Mondays).
 //   self_inspection_preview – admin: send this month's notice or reminder for every department to the admin only.
+//   to_maintenance – supervisor/admin: email a failed check (with its photos attached) to the Maintenance address,
+//             after they saved a "Sent to Maintenance" review on it. Body: { action, review_id }.
 // Sending: uses Postmark when POSTMARK_TOKEN is set, otherwise Resend when RESEND_API_KEY is set.
 import { createClient } from "npm:@supabase/supabase-js@2";
 
@@ -24,7 +26,8 @@ const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "
 const FREQ: Record<string, string> = { daily: "Daily", semiweekly: "Twice weekly", weekly: "Weekly", biweekly: "Every 2 weeks", monthly: "Monthly", quarterly: "Quarterly", semiannual: "Every 6 months", annual: "Annual", triennial: "Every 3 years" };
 const KIND: Record<string, string> = { missed: "Missed", skipped: "Skipped", failed: "Failed item" };
 
-type Settings = { test_mode: boolean; test_address: string; digest_enabled: boolean; alerts_enabled: boolean; digest_hour: number; digest_minute: number; site_url: string };
+type Settings = { test_mode: boolean; test_address: string; digest_enabled: boolean; alerts_enabled: boolean; digest_hour: number; digest_minute: number; site_url: string; maintenance_email: string };
+type Attachment = { filename: string; content: string; contentType: string }; // content is base64
 async function settings(): Promise<Settings> {
   const { data, error } = await db.from("email_settings").select("*").eq("id", 1).single();
   if (error) throw error;
@@ -47,7 +50,7 @@ function periodText(freq: string, start: string) {
 }
 
 // ------------------------------------------------------------------ sending
-async function deliver(to: string, subject: string, html: string, text: string) {
+async function deliver(to: string, subject: string, html: string, text: string, files: Attachment[] = []) {
   const from = Deno.env.get("MAIL_FROM") || DEFAULT_FROM;
   const pm = Deno.env.get("POSTMARK_TOKEN"), rs = Deno.env.get("RESEND_API_KEY");
   if (!pm && !rs) return { status: "no_provider", provider: null, provider_id: null, error: "No POSTMARK_TOKEN or RESEND_API_KEY secret is set" };
@@ -56,7 +59,8 @@ async function deliver(to: string, subject: string, html: string, text: string) 
       const r = await fetch("https://api.postmarkapp.com/email", {
         method: "POST",
         headers: { Accept: "application/json", "Content-Type": "application/json", "X-Postmark-Server-Token": pm },
-        body: JSON.stringify({ From: from, To: to, Subject: subject, HtmlBody: html, TextBody: text, MessageStream: "outbound" }),
+        body: JSON.stringify({ From: from, To: to, Subject: subject, HtmlBody: html, TextBody: text, MessageStream: "outbound",
+          ...(files.length ? { Attachments: files.map((f) => ({ Name: f.filename, Content: f.content, ContentType: f.contentType })) } : {}) }),
       });
       const b = await r.json().catch(() => ({}));
       if (!r.ok || (b.ErrorCode && b.ErrorCode !== 0)) return { status: "failed", provider: "postmark", provider_id: null, error: b.Message || `HTTP ${r.status}` };
@@ -65,7 +69,7 @@ async function deliver(to: string, subject: string, html: string, text: string) 
     const r = await fetch("https://api.resend.com/emails", {
       method: "POST",
       headers: { Authorization: `Bearer ${rs}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ from, to: [to], subject, html, text }),
+      body: JSON.stringify({ from, to: [to], subject, html, text, ...(files.length ? { attachments: files.map((f) => ({ filename: f.filename, content: f.content })) } : {}) }),
     });
     const b = await r.json().catch(() => ({}));
     if (!r.ok) return { status: "failed", provider: "resend", provider_id: null, error: b.message || `HTTP ${r.status}` };
@@ -77,7 +81,7 @@ async function deliver(to: string, subject: string, html: string, text: string) 
 
 // Sends one email (redirected to the test address in test mode) and logs it.
 // `wrapped` emails already carry their own page layout; others get the plain wrapper.
-async function send(s: Settings, kind: string, intended: string, subject: string, bodyHtml: string, bodyText: string, ref: string, wrapped = false) {
+async function send(s: Settings, kind: string, intended: string, subject: string, bodyHtml: string, bodyText: string, ref: string, wrapped = false, files: Attachment[] = []) {
   let to = intended, subj = subject, html = bodyHtml, text = bodyText;
   if (s.test_mode) {
     if (!String(s.test_address || "").includes("@")) {
@@ -90,7 +94,7 @@ async function send(s: Settings, kind: string, intended: string, subject: string
     html = wrapped ? html.replace("<!--BANNER-->", banner) : banner + html;
     text = `[Test mode: this would have gone to ${intended}]\n\n` + bodyText;
   }
-  const r = await deliver(to, subj, wrapped ? html : wrap(html, s), text);
+  const r = await deliver(to, subj, wrapped ? html : wrap(html, s), text, files);
   await db.from("email_log").insert({ kind, to_address: to, intended_for: intended, subject: subj, test: s.test_mode, provider: r.provider, provider_id: r.provider_id, status: r.status, error: r.error, ref });
   return r;
 }
@@ -440,14 +444,71 @@ async function deliverMany(to: string[], cc: string[], subject: string, html: st
   }
 }
 
+// ------------------------------------------------------------------ failed check to Maintenance
+const b64 = (buf: ArrayBuffer) => {
+  const bytes = new Uint8Array(buf); let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+};
+async function runToMaintenance(s: Settings, caller: { user_id: string; name: string }, reviewId: string) {
+  const to = String(s.maintenance_email || "").trim();
+  if (!to.includes("@")) return { status: "failed", error: "No Maintenance address is set on Admin › Email." };
+  const { data: rv } = await db.from("exception_reviews").select("*").eq("id", reviewId).maybeSingle();
+  if (!rv || rv.action !== "sent_to_maintenance" || !String(rv.exception_key).startsWith("fail:")) return { status: "failed", error: "That review isn't a Sent to Maintenance review of a failed check." };
+  const { data: ins } = await db.from("inspections").select("*").eq("id", String(rv.exception_key).slice(5)).maybeSingle();
+  if (!ins) return { status: "failed", error: "The failed check was not found." };
+  const { data: ok } = await db.rpc("user_can_see", { p_user: caller.user_id, p_asset: ins.asset_id, p_checklist: ins.checklist_id });
+  if (ok !== true) return { status: "failed", error: "That machine isn't in your departments." };
+  const [{ data: a }, { data: cl }] = await Promise.all([
+    db.from("assets").select("id,name,department,status").eq("id", ins.asset_id).maybeSingle(),
+    db.from("checklists").select("title,doc_id,frequency").eq("id", ins.checklist_id).maybeSingle(),
+  ]);
+  const failed = ((ins.answers || []) as any[]).filter((x) => x.answer === "no");
+  // Photos: attach each one (up to 9, about 25 MB in all) so whoever reads the mailbox sees them without signing in.
+  const files: Attachment[] = []; let size = 0, n = 0, skipped = 0;
+  for (const x of failed) for (const p of (Array.isArray(x.photos) ? x.photos : [])) {
+    n++;
+    if (files.length >= 9) { skipped++; continue; }
+    const { data: blob, error } = await db.storage.from("check-photos").download(p);
+    if (error || !blob) { skipped++; continue; }
+    const buf = await blob.arrayBuffer();
+    if (size + buf.byteLength > 25 * 1024 * 1024) { skipped++; continue; }
+    size += buf.byteLength;
+    files.push({ filename: `${ins.asset_id}-item${x.seq}-${files.length + 1}.jpg`, content: b64(buf), contentType: blob.type || "image/jpeg" });
+  }
+  const STATUS: Record<string, string> = { running: "Running", limited: "Running limited", down: "Down", retired: "Inactive" };
+  const machineUrl = link(s, "/machine/" + encodeURIComponent(ins.asset_id));
+  const subject = `Maintenance needed: ${ins.asset_id} ${a?.name || ""} – failed ${FREQ[ins.frequency] || ""} check`.replace(/\s+/g, " ").trim();
+  const ansText = (x: any) => x.value != null && x.value !== "" ? `${x.value}${x.unit ? " " + x.unit : ""}` : x.response === "na" ? "N/A" : x.response === "yes" ? "Yes" : x.response === "no" ? "No" : "Failed";
+  const html = `<div style="font-size:18px;font-weight:700;margin:0 0 4px">${esc(ins.asset_id)} · ${esc(a?.name || "")}</div>
+  <div style="color:#57534E;margin:0 0 14px">${esc(a?.department || "")} · now marked <b>${esc(STATUS[a?.status] || a?.status || "")}</b></div>
+  <div style="background:#FFF7ED;border:1px solid #FED7AA;border-radius:8px;padding:12px 14px;margin:0 0 14px"><b>${esc(rv.reviewed_by)}</b> sent this to Maintenance:<br>${esc(rv.note)}</div>
+  <div style="margin:0 0 6px"><b>${esc(cl?.title || "")}</b> <span style="color:#57534E">(${esc(cl?.doc_id || "")} rev ${esc(ins.revision)})</span></div>
+  <div style="color:#57534E;margin:0 0 10px">Done by ${esc(ins.performed_by)}, ${esc(fmtWhen(ins.performed_at))}</div>
+  <table style="border-collapse:collapse;width:100%;font-size:14px">${failed.map((x) => `<tr><td style="border-top:1px solid #E7E5E4;padding:8px 6px;vertical-align:top;width:28px;color:#78716C">#${esc(x.seq)}</td>
+    <td style="border-top:1px solid #E7E5E4;padding:8px 6px"><b>${esc(x.prompt)}</b>${x.criteria ? `<div style="color:#78716C;font-size:12px">Pass if: ${esc(x.criteria)}</div>` : ""}
+    <div style="color:#991B1B;margin-top:4px">Answer: ${esc(ansText(x))}${x.note ? ` – ${esc(x.note)}` : ""}</div>${(x.photos || []).length ? `<div style="color:#57534E;font-size:12px;margin-top:2px">${(x.photos || []).length} photo${(x.photos || []).length > 1 ? "s" : ""} attached</div>` : ""}</td></tr>`).join("")}</table>
+  ${ins.notes ? `<p style="margin:12px 0 0"><b>Other notes:</b> ${esc(ins.notes)}</p>` : ""}
+  ${skipped ? `<p style="margin:12px 0 0;color:#92400E">${skipped} of ${n} photos could not be attached. They can be seen on the site.</p>` : ""}
+  <p style="margin:18px 0 0"><a href="${esc(machineUrl)}" style="display:inline-block;background:${ORANGE};color:#ffffff;font-weight:bold;padding:10px 22px;border-radius:8px;text-decoration:none">Open ${esc(ins.asset_id)} on the site</a></p>`;
+  const text = [`${ins.asset_id} ${a?.name || ""} (${a?.department || ""}), now marked ${STATUS[a?.status] || a?.status || ""}`, "",
+    `${rv.reviewed_by} sent this to Maintenance: ${rv.note}`, "",
+    `${cl?.title || ""} (${cl?.doc_id || ""} rev ${ins.revision}), done by ${ins.performed_by}, ${fmtWhen(ins.performed_at)}`, "",
+    ...failed.map((x) => `#${x.seq} ${x.prompt}\n   Answer: ${ansText(x)}${x.note ? " – " + x.note : ""}${(x.photos || []).length ? ` (${x.photos.length} photo(s) attached)` : ""}`),
+    ...(ins.notes ? ["", "Other notes: " + ins.notes] : []), "", `Open on the site: ${machineUrl}`].join("\n");
+  const r = await send(s, "maintenance", to, subject, html, text, reviewId, false, files);
+  return { ...r, to: s.test_mode ? s.test_address : to, photos: files.length };
+}
+
 // ------------------------------------------------------------------ entry
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   try {
     const body = await req.json().catch(() => ({}));
     const action = String(body.action || "");
-    // Who is calling: the scheduler (shared secret) or a signed-in admin.
+    // Who is calling: the scheduler (shared secret), a signed-in admin, or (for to_maintenance only) a supervisor.
     let isCron = false, admin: { user_id: string; email: string; name: string } | null = null;
+    let sup: { user_id: string; name: string } | null = null;
     const secret = req.headers.get("x-notify-secret");
     if (secret) {
       const { data } = await db.rpc("notify_check_secret", { p: secret });
@@ -461,19 +522,29 @@ Deno.serve(async (req) => {
       const asCaller = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_ANON_KEY")!, {
         auth: { persistSession: false, autoRefreshToken: false }, global: { headers: { Authorization: `Bearer ${token}` } },
       });
-      const { data: isAdmin, error: roleErr } = await asCaller.rpc("is_admin");
+      const forMaint = action === "to_maintenance";
+      const { data: allowed, error: roleErr } = await asCaller.rpc(forMaint ? "is_supervisor" : "is_admin");
       if (roleErr) return json({ error: "Could not check your login: " + roleErr.message }, 401);
-      if (isAdmin !== true) return json({ error: "Only admins can send test emails." }, 403);
+      if (allowed !== true) return json({ error: forMaint ? "Only supervisors and admins can send to Maintenance." : "Only admins can send test emails." }, 403);
       let uid = "";
       try { uid = JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))).sub || ""; } catch (_) { /* bad token */ }
       const { data: p } = await db.from("profiles").select("role,email,display_name").eq("user_id", uid).maybeSingle();
-      if (!p || p.role !== "admin") return json({ error: "Only admins can send test emails." }, 403);
-      admin = { user_id: uid, email: p.email || "", name: p.display_name || "" };
+      if (forMaint) {
+        if (!p || (p.role !== "admin" && p.role !== "supervisor")) return json({ error: "Only supervisors and admins can send to Maintenance." }, 403);
+        sup = { user_id: uid, name: p.display_name || "" };
+      } else {
+        if (!p || p.role !== "admin") return json({ error: "Only admins can send test emails." }, 403);
+        admin = { user_id: uid, email: p.email || "", name: p.display_name || "" };
+      }
     }
     const s = await settings();
     if (action === "alerts") return json(await runAlerts(s));
     if (action === "digest") return json(await runDigest(s));
     if (action === "self_inspection") return json(await runSelfInspection(s));
+    if (action === "to_maintenance") {
+      if (!sup) return json({ error: "Not allowed" }, 403);
+      return json(await runToMaintenance(s, sup, String(body.review_id || "")));
+    }
     if (!admin) return json({ error: "Not allowed" }, 403);
     const to = String(body.to || s.test_address || admin.email || "").trim();
     if (action === "self_inspection_preview") {

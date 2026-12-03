@@ -24,7 +24,15 @@ const KIND = { missed: 'Missed', skipped: 'Skipped', failed: 'Failed item' };
 const KIND_CHIP = { missed: 'c-bad', skipped: 'c-warn', failed: 'c-info' };
 const REVIEW = { needs_review: 'Needs review', reviewed: 'Reviewed', auto_closed: 'Auto-closed' };
 const REVIEW_CHIP = { needs_review: 'c-acc', reviewed: 'c-grey', auto_closed: 'c-grey' };
-const ACTIONS = { not_used: 'Machine not used', acknowledged: 'Acknowledged', made_up: 'Made up / done later', corrective_action: 'Corrective action taken' };
+const ACTIONS = { not_used: 'Machine not used', acknowledged: 'Acknowledged', made_up: 'Made up / done later', corrective_action: 'Corrective action taken', sent_to_maintenance: 'Sent to Maintenance' };
+// Email a failed check to the Maintenance address (after a "Sent to Maintenance" review is saved).
+async function sendToMaintenance(reviewId) {
+  const { data, error } = await sb.functions.invoke('notify', { body: { action: 'to_maintenance', review_id: reviewId } });
+  if (error) { let m = errMsg(error); try { const b = await error.context.json(); if (b && b.error) m = b.error; } catch (_) { /* keep message */ } throw new Error(m); }
+  if (data && data.error) throw new Error(data.error);
+  if (!data || data.status !== 'sent') throw new Error(data && data.error ? data.error : (data && data.status === 'no_provider' ? 'No email key is set up' : 'The email did not send'));
+  return data;
+}
 // "Machine not used" clears a missed daily or weekly check with no note needed. Every other action needs a note.
 const NOT_USED_FREQS = ['daily', 'weekly'];
 const canNotUsed = (x) => x.kind === 'missed' && NOT_USED_FREQS.includes(x.frequency);
@@ -1116,7 +1124,7 @@ route('/exceptions', async () => {
     <td>${esc(x.title)}</td><td>${chip(KIND[x.kind], KIND_CHIP[x.kind])}</td>
     <td style="max-width:300px">${esc(x.detail || '')}${photoSlot(exPhotos[x.exception_key])}${x.review_action ? `<div class="small" style="margin-top:6px"><b>${esc(ACTIONS[x.review_action] || x.review_action)}</b> by ${esc(x.reviewed_by)} · ${fmtShort(x.reviewed_at)}${x.review_note ? ': ' + esc(x.review_note) : ''}</div>` : ''}</td>
     <td class="small">${esc(x.by_name || '—')}</td><td>${chip(REVIEW[x.review_status], REVIEW_CHIP[x.review_status])}</td>
-    <td style="white-space:nowrap">${x.review_status === 'needs_review' && isSup() ? `${canNotUsed(x) ? `<button class="btn sm" type="button" data-notused="${i}" title="Clear as Machine not used (no note needed)">Not used</button> ` : ''}<button class="btn sm" type="button" data-rev="${i}">Review</button>` : ''}</td></tr>
+    <td style="white-space:nowrap">${x.review_action === 'sent_to_maintenance' && isSup() ? `<button class="btn sm" type="button" data-remail="${i}" title="Send the email to Maintenance again">Email again</button>` : ''}${x.review_status === 'needs_review' && isSup() ? `${canNotUsed(x) ? `<button class="btn sm" type="button" data-notused="${i}" title="Clear as Machine not used (no note needed)">Not used</button> ` : ''}<button class="btn sm" type="button" data-rev="${i}">Review</button>` : ''}</td></tr>
     <tr data-rev-row="${i}" hidden><td colspan="8" style="background:var(--accent-soft)"></td></tr>`).join('') || '<tr><td colspan="8" class="muted" style="padding:28px;text-align:center">No exceptions match these filters.</td></tr>'}
   </tbody></table></div></section>
   <div class="grid g2">
@@ -1136,7 +1144,7 @@ route('/exceptions', async () => {
     const tr = $(`[data-rev-row="${i}"]`);
     tr.hidden = !tr.hidden;
     const cell = $('td', tr);
-    const acts = Object.entries(ACTIONS).filter(([k]) => k !== 'not_used' || canNotUsed(x));
+    const acts = Object.entries(ACTIONS).filter(([k]) => (k !== 'not_used' || canNotUsed(x)) && (k !== 'sent_to_maintenance' || x.kind === 'failed'));
     cell.innerHTML = `<form class="row" style="align-items:flex-end">
       <label>Action<select name="action">${acts.map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
       <label style="flex:1 1 300px"><span class="nlbl"></span><input name="note"></label>
@@ -1144,20 +1152,31 @@ route('/exceptions', async () => {
       <button class="btn dark" type="submit">Save review</button></form>`;
     const form = $('form', cell), act = form.elements.action, note = form.elements.note;
     const syncNote = () => {
-      const free = act.value === 'not_used';
+      const free = act.value === 'not_used', maint = act.value === 'sent_to_maintenance';
       note.required = !free;
-      note.placeholder = free ? 'Optional' : 'What was done about it?';
-      $('.nlbl', form).textContent = free ? 'Note (optional)' : 'Note (required)';
+      note.placeholder = free ? 'Optional' : maint ? 'What should Maintenance look at?' : 'What was done about it?';
+      $('.nlbl', form).textContent = free ? 'Note (optional)' : maint ? 'Note for Maintenance (required, goes in the email)' : 'Note (required)';
+      $('button[type=submit]', form).textContent = maint ? 'Save and email Maintenance' : 'Save review';
     };
     act.addEventListener('change', syncNote); syncNote();
     form.addEventListener('submit', (e) => {
       e.preventDefault(); const f2 = formData(e.target);
       busy($('button', e.target), async () => {
-        await q(sb.from('exception_reviews').insert({ exception_key: x.exception_key, action: f2.action, note: String(f2.note || '').trim(), reviewed_by: f2.by }));
-        toast('Review saved'); render();
+        const [saved] = await q(sb.from('exception_reviews').insert({ exception_key: x.exception_key, action: f2.action, note: String(f2.note || '').trim(), reviewed_by: f2.by }).select('id'));
+        if (f2.action === 'sent_to_maintenance') {
+          try { const r = await sendToMaintenance(saved.id); toast(`Review saved and emailed to ${r.to}${r.photos ? ` with ${r.photos} photo${r.photos > 1 ? 's' : ''}` : ''}.`); }
+          catch (err) { toast('Review saved, but the email to Maintenance did not go out: ' + errMsg(err) + ' Use "Email again" on the row to retry.', true); }
+        } else toast('Review saved');
+        render();
       });
     });
   }));
+  $$('[data-remail]').forEach((btn) => btn.addEventListener('click', () => busy(btn, async () => {
+    const x = rows[btn.dataset.remail];
+    const [rv] = await q(sb.from('exception_reviews').select('id').eq('exception_key', x.exception_key).eq('action', 'sent_to_maintenance').order('created_at', { ascending: false }).limit(1));
+    if (!rv) { toast('No Sent to Maintenance review found for this one.', true); return; }
+    try { const r = await sendToMaintenance(rv.id); toast(`Emailed to ${r.to}${r.photos ? ` with ${r.photos} photo${r.photos > 1 ? 's' : ''}` : ''}.`); } catch (err) { toast(errMsg(err), true); }
+  })));
   // One tap: clear a missed daily/weekly as "Machine not used" under the signed-in person's name.
   $$('[data-notused]').forEach((btn) => btn.addEventListener('click', () => {
     const x = rows[btn.dataset.notused];
@@ -2324,7 +2343,7 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
       q(sb.from('email_settings').select('*').eq('id', 1).single()),
       q(sb.from('profiles').select('user_id,login_id,display_name,role,departments,maintenance_all,all_departments,email,notify_digest').in('role', ['supervisor', 'admin'])),
       q(sb.from('people').select('name,employee_number')),
-      q(sb.from('email_log').select('created_at,kind,to_address,intended_for,subject,status,error,test').in('kind', ['digest', 'preview', 'test']).order('created_at', { ascending: false }).limit(25)),
+      q(sb.from('email_log').select('created_at,kind,to_address,intended_for,subject,status,error,test').in('kind', ['digest', 'preview', 'test', 'maintenance']).order('created_at', { ascending: false }).limit(25)),
     ]);
     const byNum = {}; ppl.forEach((x) => { if (x.employee_number) byNum[x.employee_number.toLowerCase()] = x.name; });
     const nm = (p) => byNum[String(p.login_id || '').toLowerCase()] || p.display_name || p.login_id || '—';
@@ -2335,7 +2354,7 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
     const sendTime = `${hh > 12 ? hh - 12 : hh}:${mm} ${hh >= 12 ? 'pm' : 'am'}`;
     const ready = profs.filter((p) => (p.all_departments || (p.departments || []).length) && String(p.email || '').includes('@')).length;
     const ST = { sent: ['Sent', 'c-ok'], failed: ['Failed', 'c-bad'], nothing_to_send: ['Nothing to send', 'c-grey'], no_provider: ['No email key', 'c-bad'], no_recipients: ['No one to send to', 'c-grey'] };
-    const KD = { digest: 'Exception report', preview: 'Preview', test: 'Test email' };
+    const KD = { digest: 'Exception report', preview: 'Preview', test: 'Test email', maintenance: 'Sent to Maintenance' };
     content = `<section class="card"><h2>Exception report email</h2>
       <p class="small muted" style="margin-top:0">Sent at <b>${sendTime}</b> on workdays (not on shop holidays) to every supervisor and admin login with something ticked on the <a href="#/admin/logins">Logins</a> tab, covering exactly what's ticked. Email addresses are set on the Logins tab too. No email goes out to anyone with nothing to show.</p>
       <div class="row" style="gap:10px 28px;align-items:flex-start">
@@ -2345,6 +2364,7 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
         <label style="flex:1 1 260px">Test address <span class="small muted">(while test mode is on, every email goes here instead, marked [TEST])</span><input type="email" id="es-addr" value="${esc(es.test_address || '')}" placeholder="name@fusefab.com"></label>
       </div>
       <p class="small" style="margin:10px 0 0">${es.digest_enabled ? (es.test_mode ? `<span class="chip c-warn">On, test mode</span> Reports are built for ${ready} ${ready === 1 ? 'person' : 'people'} but all go to the test address.` : `<span class="chip c-ok">On</span> Reports go to ${ready} ${ready === 1 ? 'person' : 'people'}.`) : '<span class="chip c-grey">Off</span> No reports are sent.'}</p>
+      <div class="row" style="gap:10px 28px;align-items:flex-end;margin-top:12px"><label style="flex:0 1 340px">Maintenance address <span class="small muted">(failed checks a reviewer marks "Sent to Maintenance" go here)</span><input type="email" id="es-maint" value="${esc(es.maintenance_email || '')}" placeholder="Maintenance@fusefab.com"></label></div>
       <div class="row" style="margin-top:12px"><button class="btn primary" id="es-save">Save</button>
         <button class="btn" id="es-testmail">Send a test email</button>
         <label class="row" style="flex-direction:row;gap:6px;align-items:center;margin:0"><select id="es-pv" aria-label="Whose report to preview">${profs.map((p) => `<option value="${p.user_id}" ${p.user_id === session.user.id ? 'selected' : ''}>${esc(nm(p))}</option>`).join('')}</select><button class="btn" id="es-preview">Preview their report</button></label></div>
@@ -2498,11 +2518,12 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
       else toast(`${what} didn't send: ${r.error || r.status}`, true);
     };
     $('#es-save').addEventListener('click', (e) => busy(e.target, async () => {
-      const on = $('#es-on').checked, test = $('#es-test').checked, addr = $('#es-addr').value.trim();
+      const on = $('#es-on').checked, test = $('#es-test').checked, addr = $('#es-addr').value.trim(), maint = $('#es-maint').value.trim();
+      if (maint && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(maint)) { toast('The Maintenance address doesn\'t look right.', true); return; }
       const [th, tm] = $('#es-time').value.split(':').map(Number);
       if (test && on && !addr.includes('@')) { toast('Add a test address, or turn test mode off.', true); return; }
       if (on && !test && $('#es-on').dataset.live !== '1' && !confirm('Turn on the exception report for everyone ticked below? Real emails will go out from the next report time.')) return;
-      await q(sb.from('email_settings').update({ digest_enabled: on, test_mode: test, test_address: addr, digest_hour: th, digest_minute: tm }).eq('id', 1));
+      await q(sb.from('email_settings').update({ digest_enabled: on, test_mode: test, test_address: addr, digest_hour: th, digest_minute: tm, maintenance_email: maint }).eq('id', 1));
       toast('Saved'); render();
     }));
     $('#es-testmail').addEventListener('click', (e) => busy(e.target, async () => result(await notify({ action: 'test', to: $('#es-addr').value.trim() || undefined }), 'Test email')));
