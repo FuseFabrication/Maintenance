@@ -93,6 +93,16 @@ from w_assets a
 join public.checklists c on c.asset_id = a.asset_id and c.active and c.frequency = 'monthly' and c.doc_id = 'CL-WLD-' || split_part(a.asset_id, '-', 3) || '-M'
 join w_items i on i.model = a.model;
 
+-- Rev 1 record for each new checklist (ISO 9001 revision history).
+insert into public.checklist_revisions (checklist_id, revision, title, items, change_note, approved_by, effective_date)
+select c.id, 1, c.title,
+       (select jsonb_agg(jsonb_build_object('seq', i.seq, 'area', i.area, 'prompt', i.prompt, 'criteria', i.criteria,
+                'input_type', i.input_type, 'manual_refs', i.manual_refs, 'pass_answer', i.pass_answer) order by i.seq)
+          from public.checklist_items i where i.checklist_id = c.id),
+       'Daily and weekly checks combined into one monthly check done by the floor (duplicates merged)', 'Mike Lamarca', date '2026-12-03'
+from w_assets a
+join public.checklists c on c.asset_id = a.asset_id and c.active and c.frequency = 'monthly' and c.doc_id = 'CL-WLD-' || split_part(a.asset_id, '-', 3) || '-M';
+
 update public.checklists set active = false
 where asset_id in (select asset_id from w_assets) and frequency in ('daily', 'weekly') and active;
 
