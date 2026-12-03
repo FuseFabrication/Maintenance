@@ -1979,10 +1979,12 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
       <td class="row" style="gap:6px;flex-wrap:nowrap"><button class="btn sm" data-dsave="${esc(d.name)}">Save</button><button class="btn sm danger" data-ddel="${esc(d.name)}" data-inuse="${c.own + c.people}" data-shared="${c.shared}" data-sups="${c.sups}">Delete</button></td></tr>`; }).join('') || '<tr><td colspan="7" class="muted">None yet.</td></tr>'}
     </tbody></table></div></section>`;
   } else if (tab === 'logins') {
-    const profs = await q(sb.from('profiles').select('*').order('created_at'));
+    const allProfs = await q(sb.from('profiles').select('*').order('created_at'));
     const depts = (await q(sb.from('departments').select('name').order('sort'))).map((d) => d.name);
     const ppl = await q(sb.from('people').select('name,employee_number,active'));
     const byNum = {}; ppl.forEach((x) => { if (x.employee_number) byNum[x.employee_number.toLowerCase()] = x; });
+    // People deactivated on the People tab are left off this page; their settings are kept for if they're reactivated.
+    const profs = allProfs.filter((p) => (byNum[String(p.login_id || '').toLowerCase()] || {}).active !== false);
     const nm = (p) => (byNum[String(p.login_id || '').toLowerCase()] || {}).name || p.display_name || p.login_id || '—';
     const box = (attr, uid, val, on, label, extra = '') => `<label class="small" style="display:inline-flex;flex-direction:row;gap:5px;align-items:center;font-weight:${attr === 'data-pall' ? 700 : 400}"><input type="checkbox" style="height:auto;padding:0;margin:0" ${attr}="${uid}" ${val != null ? `value="${esc(val)}"` : ''} ${on ? 'checked' : ''}>${esc(label)}${extra}</label>`;
     const row = (p) => {
