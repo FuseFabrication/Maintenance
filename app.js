@@ -1984,7 +1984,7 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
     const ppl = await q(sb.from('people').select('name,employee_number,active'));
     const byNum = {}; ppl.forEach((x) => { if (x.employee_number) byNum[x.employee_number.toLowerCase()] = x; });
     const nm = (p) => (byNum[String(p.login_id || '').toLowerCase()] || {}).name || p.display_name || p.login_id || '—';
-    const box = (attr, uid, val, on, label, extra = '') => `<label class="small" style="display:inline-flex;gap:4px;align-items:center;font-weight:${attr === 'data-pall' ? 700 : 400}"><input type="checkbox" ${attr}="${uid}" ${val != null ? `value="${esc(val)}"` : ''} ${on ? 'checked' : ''}>${esc(label)}${extra}</label>`;
+    const box = (attr, uid, val, on, label, extra = '') => `<label class="small" style="display:inline-flex;flex-direction:row;gap:5px;align-items:center;font-weight:${attr === 'data-pall' ? 700 : 400}"><input type="checkbox" style="height:auto;padding:0;margin:0" ${attr}="${uid}" ${val != null ? `value="${esc(val)}"` : ''} ${on ? 'checked' : ''}>${esc(label)}${extra}</label>`;
     const row = (p) => {
       const office = p.role === 'supervisor' || p.role === 'admin';
       const all = !!p.all_departments;
