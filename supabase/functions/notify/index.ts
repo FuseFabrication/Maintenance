@@ -5,6 +5,8 @@
 //             at or after the configured local time, and never on shop holidays.
 //   test    – admin: send one plain test email.
 //   preview – admin: build one person's report right now and send it only to the admin (or the test address).
+//   self_inspection – Monday due notice / reminder for the Monthly OSHA Self-Inspection (scheduler, every 15 min on Mondays).
+//   self_inspection_preview – admin: send this month's notice or reminder for every department to the admin only.
 // Sending: uses Postmark when POSTMARK_TOKEN is set, otherwise Resend when RESEND_API_KEY is set.
 import { createClient } from "npm:@supabase/supabase-js@2";
 
@@ -298,6 +300,146 @@ async function runPreview(s: Settings, admin: { user_id: string; email: string; 
   return res;
 }
 
+// ------------------------------------------------------------------ monthly OSHA self-inspection emails
+// Due by the 3rd Thursday of the month. Run by the scheduler every 15 minutes on Mondays; sends at or after
+// the report time set on Admin › Email (same as the exception report), once per inspection per email:
+//   notice   – the Monday 10 days before the due Thursday
+//   reminder – the Monday of the due week, only if it still isn't submitted
+// To: the department's supervisor(s). Cc: Building Safety's supervisor(s) (the owner, e.g. Kati).
+// Uses the report email switch (Admin › Email) and test mode like every other email.
+const isoAdd = (iso: string, n: number) => { const d = dayOf(iso); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+function thirdThursday(iso: string) {
+  const [y, m] = iso.split("-").map(Number);
+  const first = new Date(Date.UTC(y, m - 1, 1, 12));
+  const d = 1 + ((4 - first.getUTCDay() + 7) % 7) + 14;
+  return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+}
+const longDay = (iso: string) => fmtDay(iso, { weekday: "long", month: "long", day: "numeric", year: "numeric" });
+
+async function runSelfInspection(s: Settings, force?: { kind: "notice" | "reminder"; to: string }) {
+  const now = localParts();
+  const due = thirdThursday(now.date);
+  const kind: "notice" | "reminder" | null = force ? force.kind : now.date === isoAdd(due, -10) ? "notice" : now.date === isoAdd(due, -3) ? "reminder" : null;
+  if (!kind) return { skipped: `not a self-inspection email day (due ${due})` };
+  if (!force) {
+    if (!s.digest_enabled) return { skipped: "report email is off" };
+    if (now.hour * 60 + now.minute < s.digest_hour * 60 + s.digest_minute) return { skipped: "not report time yet" };
+  }
+  const periodStart = now.date.slice(0, 8) + "01";
+  const { data: assets, error } = await db.from("assets").select("id,name,department,status").eq("asset_type", "Safety Self-Inspection").neq("status", "retired");
+  if (error) throw error;
+  const { data: sups } = await db.from("profiles").select("login_id,display_name,email,departments").eq("role", "supervisor");
+  const { data: gone } = await db.from("people").select("employee_number").eq("active", false);
+  const inactive = new Set((gone || []).map((p) => String(p.employee_number || "").toLowerCase()));
+  const people = (sups || []).filter((p) => String(p.email || "").includes("@") && !inactive.has(String(p.login_id || "").toLowerCase()));
+  const forDept = (d: string) => people.filter((p) => (p.departments || []).includes(d));
+  let sent = 0;
+  const out: string[] = [];
+  for (const a of assets || []) {
+    const { data: cl } = await db.from("checklists").select("id,title").eq("asset_id", a.id).eq("active", true).eq("due_rule", "third_thursday").maybeSingle();
+    if (!cl) continue;
+    const ref = `${kind}:${cl.id}:${due}`;
+    if (!force) {
+      const { count } = await db.from("email_log").select("id", { count: "exact", head: true }).eq("kind", "self_inspection").eq("ref", ref).in("status", ["sent", "no_recipients"]);
+      if (count) continue;
+    }
+    const { count: done } = await db.from("inspections").select("id", { count: "exact", head: true }).eq("checklist_id", cl.id).eq("period_start", periodStart);
+    if (done && !force) { out.push(`${a.id}: already submitted`); continue; }
+    const { data: shared } = await db.from("asset_departments").select("department").eq("asset_id", a.id);
+    const depts = (shared || []).map((x) => x.department).filter((d) => d !== a.department);
+    const to = depts.flatMap(forDept);
+    const cc = forDept(a.department || "").filter((p) => !to.some((t) => t.email === p.email));
+    const { data: dr } = await db.from("inspection_drafts").select("answers,saved_by,saved_at").eq("checklist_id", cl.id).eq("period_start", periodStart).maybeSingle();
+    const { count: nItems } = await db.from("checklist_items").select("id", { count: "exact", head: true }).eq("checklist_id", cl.id);
+    const deptName = depts.join(", ") || a.name;
+    const month = fmtDay(periodStart, { month: "long" });
+    const first = (p: { display_name: string; login_id: string }) => String(p.display_name || p.login_id).split(/\s+/)[0];
+    const hello = to.length ? to.map(first).join(" and ") : "Hello";
+    const url = link(s, "/safety/" + cl.id);
+    const friday = isoAdd(due, -6);
+    const statusLine = dr ? `Started, not submitted (${Object.keys(dr.answers || {}).length} of ${nItems || "?"} answered, saved ${fmtWhen(dr.saved_at)} by ${dr.saved_by})` : "Not started";
+    const subject = kind === "notice"
+      ? `Monthly OSHA Self-Inspection – ${deptName} – due ${shortDay(due)}`
+      : `REMINDER: Monthly OSHA Self-Inspection – ${deptName} – due this Thursday, ${fmtDay(due, { month: "short", day: "numeric" })}`;
+    const html = kind === "notice"
+      ? `<div style="font-size:18px;font-weight:700;margin-bottom:10px">Your monthly safety self-inspection is due</div>
+        <p style="margin:0 0 10px">${esc(hello)},</p>
+        <p style="margin:0 0 10px">The ${esc(month)} <b>Monthly OSHA Self-Inspection</b> for <b>${esc(deptName)}</b> is due by <b>${esc(longDay(due))}</b>.</p>
+        <p style="margin:0 0 14px">It has ${nItems || ""} items (sections A–L). Answer each one Yes, No or N/A, and add a comment to any No. You can save and finish later.</p>
+        <p style="margin:0 0 12px"><a href="${esc(url)}" style="background:${ORANGE};color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;font-weight:700">Open the inspection</a></p>
+        <p style="margin:0;font-size:12px;color:#78716C">Sign in with your own employee number. It isn't on the floor tablets.</p>`
+      : `<div style="font-size:18px;font-weight:700;color:#991B1B;margin-bottom:10px">Reminder: not submitted yet</div>
+        <p style="margin:0 0 10px">${esc(hello)},</p>
+        <p style="margin:0 0 10px">The ${esc(month)} <b>Monthly OSHA Self-Inspection</b> for <b>${esc(deptName)}</b> wasn't submitted by Friday, ${esc(fmtDay(friday, { month: "long", day: "numeric" }))}. It is due by <b>${esc(longDay(due))}</b>.</p>
+        <div style="background:#FFF7ED;border:1px solid #FED7AA;border-radius:8px;padding:10px 14px;margin:0 0 12px">Status: <b>${esc(statusLine)}</b></div>
+        <p style="margin:0 0 14px">If it isn't submitted by ${esc(fmtDay(due, { month: "long", day: "numeric" }))}, it's recorded as a missed check and listed on the Exceptions page.</p>
+        <p style="margin:0"><a href="${esc(url)}" style="background:${ORANGE};color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;font-weight:700">Finish the inspection</a></p>`;
+    const text = kind === "notice"
+      ? `${hello},\n\nThe ${month} Monthly OSHA Self-Inspection for ${deptName} is due by ${longDay(due)}.\nAnswer each item Yes, No or N/A, and add a comment to any No.\n\nOpen it: ${url}`
+      : `${hello},\n\nREMINDER: the ${month} Monthly OSHA Self-Inspection for ${deptName} wasn't submitted by Friday. It is due by ${longDay(due)}.\nStatus: ${statusLine}\n\nFinish it: ${url}`;
+    if (force) {
+      const banner = `<div style="background:#FEF3C7;border:1px solid #F59E0B;padding:8px 12px;margin:0 0 14px;font:13px Arial,sans-serif">Preview: normally to ${esc(to.map((p) => p.email).join(", ") || "nobody (no supervisor set)")}${cc.length ? `, cc ${esc(cc.map((p) => p.email).join(", "))}` : ""}.</div>`;
+      const r = await deliver(force.to, `[PREVIEW] ${subject}`, wrap(banner + html, s), text);
+      await db.from("email_log").insert({ kind: "preview", to_address: force.to, intended_for: deptName, subject: `[PREVIEW] ${subject}`, test: true, provider: r.provider, provider_id: r.provider_id, status: r.status, error: r.error });
+      sent++;
+      continue;
+    }
+    if (!to.length) {
+      await db.from("email_log").insert({ kind: "self_inspection", to_address: "", intended_for: deptName, subject, test: s.test_mode, status: "no_recipients", ref });
+      out.push(`${a.id}: no supervisor with an email`);
+      continue;
+    }
+    await sendCc(s, to.map((p) => p.email), cc.map((p) => p.email), subject, html, text, ref);
+    sent++;
+    out.push(`${a.id}: ${kind} sent`);
+  }
+  return { kind, due, emails: sent, detail: out };
+}
+
+// Like send(), but one email to several people with copies; logged once.
+async function sendCc(s: Settings, to: string[], cc: string[], subject: string, bodyHtml: string, bodyText: string, ref: string) {
+  const intended = to.join(", ") + (cc.length ? ` (cc ${cc.join(", ")})` : "");
+  let html = bodyHtml, subj = subject, text = bodyText, rTo = to, rCc = cc;
+  if (s.test_mode) {
+    if (!String(s.test_address || "").includes("@")) {
+      await db.from("email_log").insert({ kind: "self_inspection", to_address: "", intended_for: intended, subject, test: true, status: "failed", error: "Test mode is on but no test address is set", ref });
+      return;
+    }
+    html = `<div style="background:#FEF3C7;border:1px solid #F59E0B;padding:8px 12px;margin:0 0 14px;font:13px Arial,sans-serif;color:#1C1917">Test mode: this would have gone to <b>${esc(intended)}</b>.</div>` + html;
+    subj = `[TEST] ${subject}`; text = `[Test mode: this would have gone to ${intended}]\n\n` + text;
+    rTo = [s.test_address]; rCc = [];
+  }
+  const r = await deliverMany(rTo, rCc, subj, wrap(html, s), text);
+  await db.from("email_log").insert({ kind: "self_inspection", to_address: rTo.concat(rCc).join(", "), intended_for: intended, subject: subj, test: s.test_mode, provider: r.provider, provider_id: r.provider_id, status: r.status, error: r.error, ref });
+}
+async function deliverMany(to: string[], cc: string[], subject: string, html: string, text: string) {
+  const from = Deno.env.get("MAIL_FROM") || DEFAULT_FROM;
+  const pm = Deno.env.get("POSTMARK_TOKEN"), rs = Deno.env.get("RESEND_API_KEY");
+  if (!pm && !rs) return { status: "no_provider", provider: null, provider_id: null, error: "No POSTMARK_TOKEN or RESEND_API_KEY secret is set" };
+  try {
+    if (pm) {
+      const r = await fetch("https://api.postmarkapp.com/email", {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json", "X-Postmark-Server-Token": pm },
+        body: JSON.stringify({ From: from, To: to.join(", "), ...(cc.length ? { Cc: cc.join(", ") } : {}), Subject: subject, HtmlBody: html, TextBody: text, MessageStream: "outbound" }),
+      });
+      const b = await r.json().catch(() => ({}));
+      if (!r.ok || (b.ErrorCode && b.ErrorCode !== 0)) return { status: "failed", provider: "postmark", provider_id: null, error: b.Message || `HTTP ${r.status}` };
+      return { status: "sent", provider: "postmark", provider_id: b.MessageID || null, error: null };
+    }
+    const r = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${rs}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ from, to, ...(cc.length ? { cc } : {}), subject, html, text }),
+    });
+    const b = await r.json().catch(() => ({}));
+    if (!r.ok) return { status: "failed", provider: "resend", provider_id: null, error: b.message || `HTTP ${r.status}` };
+    return { status: "sent", provider: "resend", provider_id: b.id || null, error: null };
+  } catch (e) {
+    return { status: "failed", provider: pm ? "postmark" : "resend", provider_id: null, error: String(e) };
+  }
+}
+
 // ------------------------------------------------------------------ entry
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
@@ -331,8 +473,13 @@ Deno.serve(async (req) => {
     const s = await settings();
     if (action === "alerts") return json(await runAlerts(s));
     if (action === "digest") return json(await runDigest(s));
+    if (action === "self_inspection") return json(await runSelfInspection(s));
     if (!admin) return json({ error: "Not allowed" }, 403);
     const to = String(body.to || s.test_address || admin.email || "").trim();
+    if (action === "self_inspection_preview") {
+      if (!to.includes("@")) return json({ error: "No address to send to. Add your email on Admin › Email first." }, 400);
+      return json(await runSelfInspection(s, { kind: body.kind === "reminder" ? "reminder" : "notice", to }));
+    }
     if (action === "preview") {
       if (!to.includes("@")) return json({ error: "No address to send to. Add your email on Admin › Email first." }, 400);
       return json(await runPreview(s, admin, body.user_id ? String(body.user_id) : null, to));

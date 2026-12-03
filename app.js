@@ -6,7 +6,8 @@
 
 const CFG = window.FUSE_CONFIG || {};
 const TZ = CFG.timeZone || 'America/New_York';
-const IDLE_MS = (CFG.idleMinutes || 10) * 60000;
+const IDLE_MS = (CFG.idleMinutes || 5) * 60000;
+const IDLE_WARN_MS = Math.min((CFG.idleWarnSeconds ?? 60) * 1000, IDLE_MS);
 const sb = window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey);
 const app = document.getElementById('app');
 
@@ -23,11 +24,18 @@ const KIND = { missed: 'Missed', skipped: 'Skipped', failed: 'Failed item' };
 const KIND_CHIP = { missed: 'c-bad', skipped: 'c-warn', failed: 'c-info' };
 const REVIEW = { needs_review: 'Needs review', reviewed: 'Reviewed', auto_closed: 'Auto-closed' };
 const REVIEW_CHIP = { needs_review: 'c-acc', reviewed: 'c-grey', auto_closed: 'c-grey' };
-const ACTIONS = { acknowledged: 'Acknowledged', made_up: 'Made up / done later', corrective_action: 'Corrective action taken' };
+const ACTIONS = { not_used: 'Machine not used', acknowledged: 'Acknowledged', made_up: 'Made up / done later', corrective_action: 'Corrective action taken' };
+// "Machine not used" clears a missed daily or weekly check with no note needed. Every other action needs a note.
+const NOT_USED_FREQS = ['daily', 'weekly'];
+const canNotUsed = (x) => x.kind === 'missed' && NOT_USED_FREQS.includes(x.frequency);
 const LOG_KIND = { repair: 'Repair', pm: 'Preventive maintenance', inspection: 'Inspection', calibration: 'Calibration', other: 'Other work', oil_change: 'Oil change', tires: 'Tires', vehicle_other: 'Other vehicle service' };
 // Vehicles (FUSE-VEH-*) and trailers (FUSE-TRL-*) get their own service log types; trailers have no engine, so no oil change.
 const isVeh = (id) => /^FUSE-VEH-/.test(id);
 const isRoadUnit = (id) => /^FUSE-(VEH|TRL)-/.test(id);
+// Monthly OSHA Self-Inspection: one per department, done by its supervisor in the office screens.
+// It isn't a machine, so it stays off the floor tablets, the shop map and the machine lists.
+const SSI_TYPE = 'Safety Self-Inspection';
+const isSSI = (a) => !!a && a.asset_type === SSI_TYPE;
 const VEH_KINDS = ['oil_change', 'tires', 'vehicle_other'];
 const logKindsFor = (id) => isRoadUnit(id) ? [...VEH_KINDS.filter((k) => k !== 'oil_change' || isVeh(id)), 'repair', 'other'] : Object.keys(LOG_KIND).filter((k) => !VEH_KINDS.includes(k));
 const LOG_HINT = { oil_change: 'Oil and filter changed', tires: 'e.g. Rotated, replaced 2 front, patched right rear', vehicle_other: 'e.g. Wiper blades, coolant top-off, washer fluid, battery' };
@@ -223,16 +231,61 @@ function isFloorRoute(p) { p = p || currentPath(); return p.startsWith('/floor')
 // Tablet logins can only use the tablet screens (checks, machine list, shop map).
 const tabletAllowed = (p) => isFloorRoute(p) || p === '/map';
 
-function touch() { lastActivity = Date.now(); }
-['pointerdown', 'keydown', 'touchstart'].forEach((ev) => window.addEventListener(ev, touch, { passive: true }));
 // Tablet logins sign themselves out after a period with no use, so the next person signs in as themselves.
-setInterval(async () => {
-  if (session && profile && profile.role === 'tablet' && Date.now() - lastActivity > IDLE_MS) {
-    await sb.auth.signOut();
-    session = null; profile = null; location.hash = '#/'; render();
-    toast('Signed out for inactivity.');
+// A "Still there?" countdown shows first; any tap or keypress keeps them signed in.
+// The last-use time is kept in localStorage so reloading the page does not restart the clock.
+const AKEY = 'fuse.lastActivity';
+let lastSaved = 0, idleDlg = null, signingOut = false;
+try { const v = Number(localStorage.getItem(AKEY)); if (v > 0 && v < Date.now()) lastActivity = v; } catch (e) { /* storage off */ }
+function touch() {
+  lastActivity = Date.now();
+  if (lastActivity - lastSaved > 5000) { lastSaved = lastActivity; try { localStorage.setItem(AKEY, String(lastActivity)); } catch (e) { /* storage off */ } }
+}
+['pointerdown', 'keydown', 'touchstart'].forEach((ev) => window.addEventListener(ev, touch, { passive: true, capture: true }));
+const isTabletLogin = () => !!(session && profile && profile.role === 'tablet');
+function closeIdleWarning() {
+  const d = idleDlg; idleDlg = null;
+  if (d) { if (d.open) d.close(); d.remove(); }
+}
+function showIdleWarning() {
+  idleDlg = document.createElement('dialog');
+  idleDlg.className = 'idledlg';
+  idleDlg.setAttribute('aria-labelledby', 'idleTitle');
+  idleDlg.innerHTML = `<h2 id="idleTitle">Still there?</h2>
+    <p>You'll be signed out in <b class="idlesecs" aria-live="polite"></b> seconds because the tablet hasn't been used.</p>
+    <p class="small muted">Anything not yet submitted will be lost.</p>
+    <button type="button" class="btn primary big" data-stay>Keep me signed in</button>`;
+  // Any tap on the warning (button or the dimmed area around it) keeps them signed in. It closes on the
+  // click, not the finger-down, so the same tap can't land on a checklist button underneath.
+  idleDlg.addEventListener('click', () => { touch(); closeIdleWarning(); });
+  idleDlg.addEventListener('cancel', (e) => { e.preventDefault(); touch(); closeIdleWarning(); });
+  document.body.appendChild(idleDlg);
+  idleDlg.showModal();
+}
+async function idleSignOut() {
+  if (signingOut) return;
+  signingOut = true;
+  closeIdleWarning();
+  $$('dialog[open]').forEach((d) => d.close());
+  try { await sb.auth.signOut(); } catch (e) { /* signed out locally anyway */ }
+  session = null; profile = null; person = null;
+  lastActivity = Date.now();
+  signingOut = false;
+  location.hash = '#/'; render();
+  toast('Signed out for inactivity.');
+}
+setInterval(() => {
+  if (!isTabletLogin()) { if (idleDlg) closeIdleWarning(); return; }
+  const idle = Date.now() - lastActivity;
+  if (idle >= IDLE_MS) { idleSignOut(); return; }
+  if (idle >= IDLE_MS - IDLE_WARN_MS) {
+    if (!idleDlg) showIdleWarning();
+    const n = $('.idlesecs', idleDlg);
+    if (n) n.textContent = Math.max(1, Math.ceil((IDLE_MS - idle) / 1000));
   }
-}, 20000);
+}, 1000);
+// A key press on a keyboard-equipped tablet also dismisses the warning (Escape is handled by 'cancel').
+window.addEventListener('keydown', (e) => { if (idleDlg && e.key !== 'Escape') closeIdleWarning(); });
 const tabletDept = () => localStorage.getItem(DKEY) || '';
 
 // ------------------------------------------------------------------ data
@@ -255,6 +308,7 @@ async function loadCore() {
   shared.forEach((s) => { if (assetById[s.asset_id]) assetById[s.asset_id].shared.push(s.department); });
   status.forEach((s) => { if (assetById[s.asset_id]) assetById[s.asset_id].checks.push(s); });
   assets.forEach((a) => a.checks.sort((x, y) => FREQ_ORDER.indexOf(x.frequency) - FREQ_ORDER.indexOf(y.frequency)));
+  assets.forEach((a) => { a.isSSI = isSSI(a); });
   core = { depts: depts.map((d) => d.name), assets, assetById, status };
   if (isScoped()) {
     const mine = new Set(scopeDepts());
@@ -270,9 +324,12 @@ async function loadCore() {
     core.status = status.filter((s) => assetById[s.asset_id] && (assetById[s.asset_id].scope === 'own' || maintCl.has(s.checklist_id)));
     core.depts = core.depts.filter((d) => mine.has(d));
   }
+  // Self-inspections get their own page; keep them out of the machine check lists.
+  core.ssiStatus = core.status.filter((s) => assetById[s.asset_id] && assetById[s.asset_id].isSSI);
+  core.status = core.status.filter((s) => !(assetById[s.asset_id] && assetById[s.asset_id].isSSI));
   return core;
 }
-const activeAssets = () => core.assets.filter((a) => a.status !== 'retired');
+const activeAssets = () => core.assets.filter((a) => a.status !== 'retired' && !a.isSSI);
 const deptAssets = (dept) => activeAssets().filter((a) => a.department === dept || a.shared.includes(dept))
   .sort((x, y) => (x.department === dept ? 0 : 1) - (y.department === dept ? 0 : 1) || (x.id < y.id ? -1 : 1));
 function dailyState(a) {
@@ -326,6 +383,7 @@ function officeShell(active, body, badge) {
     ['/dash', 'Dashboard'], ['/machines', 'Machines'], ['/departments', 'Departments'],
     ['/exceptions', 'Exceptions'], ['/map', 'Shop floor map'], ['/floor', 'Tablet check-in'],
   ];
+  if (isSup()) nav.splice(4, 0, ['/safety', 'Safety self-inspection']);
   if (isSup()) nav.push(['/reports', 'Reports']);
   if (isAdmin()) nav.push(['/manual-pages', 'Manual pages']);
   if (isAdmin()) nav.push(['/outside', 'Outside inspections']);
@@ -333,7 +391,7 @@ function officeShell(active, body, badge) {
   return `<div class="office">
   <nav class="side" aria-label="Main">
     <div class="brand"><a href="#/dash" class="homelogo" aria-label="Fuse Fabrication &amp; Machine – home"><img src="logo-fuse.png" alt="Fuse Fabrication &amp; Machine"></a><span>Asset Maintenance</span></div>
-    ${nav.map(([h, t]) => `<a href="#${h}" class="${active === h ? 'on' : ''}">${t}${h === '/exceptions' && badge ? `<span class="chip c-warn">${badge}</span>` : ''}</a>`).join('')}
+    ${nav.map(([h, t]) => `<a href="#${h}" class="${active === h ? 'on' : ''}">${t}${h === '/exceptions' && badge ? `<span class="chip c-warn">${badge}</span>` : ''}${h === '/safety' && ssiDue() ? '<span class="chip c-acc">Due</span>' : ''}</a>`).join('')}
     <div class="foot"><span>${esc(session.user.email)} · ${esc(profile.role)}</span><button type="button" data-signout>Sign out</button></div>
   </nav>
   <main class="main">${body || '<!--BODY-->'}</main></div>`;
@@ -393,6 +451,7 @@ function renderLogin(notice) {
       const { data, error } = await sb.auth.signInWithPassword({ email: String(f.email).trim().includes('@') ? String(f.email).trim() : String(f.email).trim().toLowerCase() + '@' + (window.FUSE_CONFIG.loginDomain || 'fuse.example.com'), password: f.password });
       if (error) throw error;
       session = data.session; profile = null;
+      touch();
       await render();
     });
   });
@@ -770,7 +829,7 @@ route('/machine/([^/?]+)', async (id) => {
   const corrBtn = (type, rid) => isAdmin() ? `<button type="button" class="btn sm" data-correct="${type}:${rid}">Add correction</button>` : '';
   const hist = [
     ...insp.map((r) => ({ at: r.performed_at, html: `${chip(FREQ[r.frequency] + ' check', r.result === 'fail' ? 'c-info' : 'c-ok')} <b>${r.result === 'fail' ? 'Done – item failed' : 'Done – all passed'}</b> · Rev ${r.revision}
-      <details style="margin-top:6px"><summary class="small">${r.answers.length} item${r.answers.length === 1 ? '' : 's'} · show answers</summary><table style="margin-top:6px"><tbody>${r.answers.map((x) => `<tr><td style="width:36px">${x.seq}</td><td>${esc(x.prompt)}${x.note ? `<div class="small t-bad">${esc(x.note)}</div>` : ''}</td><td style="width:60px;font-weight:700" class="${x.answer === 'no' ? 't-bad' : 't-ok'}">${x.response ? (x.response === 'no' ? 'No' : 'Yes') : x.value != null ? esc(x.value) : (x.answer === 'no' ? 'No' : 'Yes')}</td></tr>`).join('')}</tbody></table>${r.notes ? `<p class="small">Notes: ${esc(r.notes)}</p>` : ''}</details>${corrHtml('inspection', r.id)}`, who: r.performed_by, type: 'inspection', id: r.id })),
+      <details style="margin-top:6px"><summary class="small">${r.answers.length} item${r.answers.length === 1 ? '' : 's'} · show answers</summary><table style="margin-top:6px"><tbody>${r.answers.map((x) => `<tr><td style="width:36px">${x.seq}</td><td>${esc(x.prompt)}${x.note ? `<div class="small t-bad">${esc(x.note)}</div>` : ''}</td><td style="width:60px;font-weight:700" class="${x.answer === 'no' ? 't-bad' : 't-ok'}">${x.response ? (x.response === 'no' ? 'No' : x.response === 'na' ? 'N/A' : 'Yes') : x.value != null ? esc(x.value) : (x.answer === 'no' ? 'No' : 'Yes')}</td></tr>`).join('')}</tbody></table>${r.notes ? `<p class="small">Notes: ${esc(r.notes)}</p>` : ''}</details>${corrHtml('inspection', r.id)}`, who: r.performed_by, type: 'inspection', id: r.id })),
     ...skips.map((r) => ({ at: r.created_at, html: `${chip(FREQ[r.frequency] + ' check skipped', 'c-warn')} <b>${esc(SKIP_REASONS[r.reason])}</b><div class="small muted">${esc(r.note)}${r.makeup ? ' · make-up: ' + esc(r.makeup) : ''}</div>${corrHtml('skip', r.id)}`, who: r.reported_by, type: 'skip', id: r.id })),
     ...probs.map((r) => ({ at: r.created_at, html: `${chip('Problem', 'c-bad')} <b>${esc(r.category)}</b>${r.loto ? ' · LOTO applied' : ''}<div class="small">${esc(r.description)}</div>${corrHtml('problem', r.id)}`, who: r.reported_by, type: 'problem', id: r.id })),
     ...chg.map((r) => ({ at: r.created_at, html: `${chip('Status', 'c-grey')} ${esc(STATUS[r.old_status] || r.old_status || '—')} → <b>${esc(STATUS[r.new_status] || r.new_status)}</b>${r.note ? `<div class="small muted">${esc(r.note)}</div>` : ''}${corrHtml('status_change', r.id)}`, who: r.changed_by, type: 'status_change', id: r.id })),
@@ -1047,9 +1106,9 @@ route('/exceptions', async () => {
   ${rows.map((x, i) => `<tr><td style="white-space:nowrap">${fmtShort(x.period_start)}${x.frequency !== 'daily' ? `<div class="tiny muted">${FREQ[x.frequency]}</div>` : ''}</td>
     <td><a class="tag" href="#/machine/${encodeURIComponent(x.asset_id)}" style="text-decoration:none">${esc(x.asset_id)}</a><div class="tiny muted">${esc(x.department || '')}</div></td>
     <td>${esc(x.title)}</td><td>${chip(KIND[x.kind], KIND_CHIP[x.kind])}</td>
-    <td style="max-width:300px">${esc(x.detail || '')}${x.review_note ? `<div class="small" style="margin-top:6px"><b>${esc(ACTIONS[x.review_action])}</b> by ${esc(x.reviewed_by)} · ${fmtShort(x.reviewed_at)}: ${esc(x.review_note)}</div>` : ''}</td>
+    <td style="max-width:300px">${esc(x.detail || '')}${x.review_action ? `<div class="small" style="margin-top:6px"><b>${esc(ACTIONS[x.review_action] || x.review_action)}</b> by ${esc(x.reviewed_by)} · ${fmtShort(x.reviewed_at)}${x.review_note ? ': ' + esc(x.review_note) : ''}</div>` : ''}</td>
     <td class="small">${esc(x.by_name || '—')}</td><td>${chip(REVIEW[x.review_status], REVIEW_CHIP[x.review_status])}</td>
-    <td>${x.review_status === 'needs_review' && isSup() ? `<button class="btn sm" type="button" data-rev="${i}">Review</button>` : ''}</td></tr>
+    <td style="white-space:nowrap">${x.review_status === 'needs_review' && isSup() ? `${canNotUsed(x) ? `<button class="btn sm" type="button" data-notused="${i}" title="Clear as Machine not used (no note needed)">Not used</button> ` : ''}<button class="btn sm" type="button" data-rev="${i}">Review</button>` : ''}</td></tr>
     <tr data-rev-row="${i}" hidden><td colspan="8" style="background:var(--accent-soft)"></td></tr>`).join('') || '<tr><td colspan="8" class="muted" style="padding:28px;text-align:center">No exceptions match these filters.</td></tr>'}
   </tbody></table></div></section>
   <div class="grid g2">
@@ -1069,17 +1128,34 @@ route('/exceptions', async () => {
     const tr = $(`[data-rev-row="${i}"]`);
     tr.hidden = !tr.hidden;
     const cell = $('td', tr);
+    const acts = Object.entries(ACTIONS).filter(([k]) => k !== 'not_used' || canNotUsed(x));
     cell.innerHTML = `<form class="row" style="align-items:flex-end">
-      <label>Action<select name="action">${Object.entries(ACTIONS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
-      <label style="flex:1 1 300px">Note (required)<input name="note" required placeholder="What was done about it?"></label>
+      <label>Action<select name="action">${acts.map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
+      <label style="flex:1 1 300px"><span class="nlbl"></span><input name="note"></label>
       <label>Reviewed by<input name="by" required value="${esc(profile.display_name)}"></label>
       <button class="btn dark" type="submit">Save review</button></form>`;
-    $('form', cell).addEventListener('submit', (e) => {
+    const form = $('form', cell), act = form.elements.action, note = form.elements.note;
+    const syncNote = () => {
+      const free = act.value === 'not_used';
+      note.required = !free;
+      note.placeholder = free ? 'Optional' : 'What was done about it?';
+      $('.nlbl', form).textContent = free ? 'Note (optional)' : 'Note (required)';
+    };
+    act.addEventListener('change', syncNote); syncNote();
+    form.addEventListener('submit', (e) => {
       e.preventDefault(); const f2 = formData(e.target);
       busy($('button', e.target), async () => {
-        await q(sb.from('exception_reviews').insert({ exception_key: x.exception_key, action: f2.action, note: f2.note, reviewed_by: f2.by }));
+        await q(sb.from('exception_reviews').insert({ exception_key: x.exception_key, action: f2.action, note: String(f2.note || '').trim(), reviewed_by: f2.by }));
         toast('Review saved'); render();
       });
+    });
+  }));
+  // One tap: clear a missed daily/weekly as "Machine not used" under the signed-in person's name.
+  $$('[data-notused]').forEach((btn) => btn.addEventListener('click', () => {
+    const x = rows[btn.dataset.notused];
+    busy(btn, async () => {
+      await q(sb.from('exception_reviews').insert({ exception_key: x.exception_key, action: 'not_used', note: '', reviewed_by: profile.display_name }));
+      toast('Cleared: machine not used'); render();
     });
   }));
 });
@@ -1211,7 +1287,7 @@ route('/reports/completed', async () => {
     ${sel('dept', [['', 'All departments'], ...core.depts.map((d) => [d, d])], f.dept, 'Department')}
     ${sel('asset', [['', 'All machines'], ...core.assets.map((a) => [a.id, a.id + ' · ' + a.name])], f.asset, 'Machine')}
     ${sel('freq', [['', 'All frequencies'], ...FREQ_ORDER.map((x) => [x, FREQ[x]])], f.freq, 'Frequency')}
-    ${sel('group', [['', 'Floor and maintenance'], ['floor', 'Floor'], ['maintenance', 'Maintenance']], f.group, 'Done by group')}
+    ${sel('group', [['', 'Everyone'], ['floor', 'Floor'], ['maintenance', 'Maintenance'], ['supervisor', 'Supervisors']], f.group, 'Done by group')}
     ${sel('result', [['', 'Any result'], ['pass', 'Pass'], ['fail', 'Failed item']], f.result, 'Result')}
   </form>
   ${r.data.length >= LIMIT ? `<p class="notice">Showing the most recent ${LIMIT} records. Narrow the dates to see the rest.</p>` : ''}
@@ -1240,7 +1316,7 @@ const ymdDate = (s) => { const [y, m, d] = String(s).slice(0, 10).split('-').map
 const xlDate = (s) => { const [y, m, d] = String(s).slice(0, 10).split('-').map(Number); return new Date(Date.UTC(y, m - 1, d)); };
 const addDays = (s, n) => { const d = ymdDate(s); d.setDate(d.getDate() + n); return d.toLocaleDateString('en-CA'); };
 const shopDay = (ts) => (ts ? new Date(ts).toLocaleDateString('en-CA', { timeZone: TZ }) : '');
-const ansText = (x) => (x.response ? (x.response === 'no' ? 'No' : 'Yes') : x.value != null && x.value !== '' ? `${x.value}${x.unit ? ' ' + x.unit : ''}` : (x.answer === 'no' ? 'No' : 'Yes'));
+const ansText = (x) => (x.response ? (x.response === 'no' ? 'No' : x.response === 'na' ? 'N/A' : 'Yes') : x.value != null && x.value !== '' ? `${x.value}${x.unit ? ' ' + x.unit : ''}` : (x.answer === 'no' ? 'No' : 'Yes'));
 const CH_STATUS = { done: ['Done', 'c-ok', 'ok'], fail: ['Done – item failed', 'c-bad', 'bad'], skipped: ['Skipped', 'c-warn', 'warn'], excused: ['Skipped (excused)', 'c-grey', 'muted'], missed: ['Missed', 'c-bad', 'bad'], due: ['Due now', 'c-acc', 'warn'] };
 let excelLib = null;
 function loadExcel() {
@@ -1302,7 +1378,7 @@ route('/reports/checks', async () => {
     q(sb.from('checklists').select('id,asset_id,frequency,title,doc_id,revision,assigned_group,active').in('asset_id', ids)),
     q(sb.from('inspections').select('id,checklist_id,asset_id,frequency,revision,period_start,performed_by,performed_at,result,answers,notes').in('asset_id', ids).gte('performed_at', lo).lt('performed_at', hi).order('performed_at').limit(20000)),
     q(sb.from('skips').select('id,checklist_id,asset_id,frequency,period_start,reason,note,makeup,reported_by,created_at').in('asset_id', ids).gte('created_at', lo).lt('created_at', hi).limit(20000)),
-    q(sb.from('v_exceptions').select('checklist_id,asset_id,frequency,period_start,occurred_at,review_status,reviewed_by,review_note').eq('kind', 'missed').in('asset_id', ids).gte('period_start', addDays(f.from, -366)).lte('period_start', f.to).limit(20000)),
+    q(sb.from('v_exceptions').select('checklist_id,asset_id,frequency,period_start,occurred_at,review_status,review_action,reviewed_by,review_note').eq('kind', 'missed').in('asset_id', ids).gte('period_start', addDays(f.from, -366)).lte('period_start', f.to).limit(20000)),
     q(sb.from('corrections').select('target_type,target_id,reason,corrected_by,created_at').in('asset_id', ids).order('created_at').limit(20000)),
   ]);
   const clById = {}; cls.forEach((c) => { clById[c.id] = c; });
@@ -1320,7 +1396,7 @@ route('/reports/checks', async () => {
       detail: [SKIP_REASONS[x.reason] || x.reason, x.note, x.makeup ? 'Make-up: ' + x.makeup : ''].filter(Boolean).join(' · ') }); });
   miss.forEach((x) => { const d = x.occurred_at ? shopDay(x.occurred_at) : x.period_start; if (!inRange(d)) return;
     add({ kind: 'missed', date: d, at: x.occurred_at, checklist_id: x.checklist_id, asset_id: x.asset_id, freq: x.frequency, period: x.period_start, by: '',
-      detail: x.reviewed_by ? `Reviewed by ${x.reviewed_by}${x.review_note ? ': ' + x.review_note : ''}` : 'Not reviewed yet' }); });
+      detail: x.reviewed_by ? `${x.review_action === 'not_used' ? 'Machine not used – reviewed' : 'Reviewed'} by ${x.reviewed_by}${x.review_note ? ': ' + x.review_note : ''}` : 'Not reviewed yet' }); });
   if (f.to >= today) core.status.filter((s) => ids.includes(s.asset_id) && s.state === 'due' && s.asset_status !== 'retired')
     .forEach((s) => add({ kind: 'due', date: today, at: null, checklist_id: s.checklist_id, asset_id: s.asset_id, freq: s.frequency, period: s.period_start, by: '', detail: s.due_by ? 'Due by ' + fmtDate(s.due_by) : '' }));
   rows.sort((x, y) => (x.asset_id < y.asset_id ? -1 : x.asset_id > y.asset_id ? 1 : 0) || (x.c.title || '').localeCompare(y.c.title || '') || (x.date < y.date ? -1 : x.date > y.date ? 1 : 0));
@@ -1643,13 +1719,13 @@ route('/reports/compliance', async () => {
   const tot = sum(rows);
   const group = (keyFn) => { const g = {}; rows.forEach((r) => { const k = keyFn(r); (g[k] = g[k] || []).push(r); }); return Object.entries(g).map(([k, rs]) => ({ k, ...sum(rs) })).sort((x, y) => (x.k < y.k ? -1 : 1)); };
   const byDept = group((r) => r.a.department), byFreq = group((r) => FREQ[r.c.frequency] || r.c.frequency);
-  const sub = `${fmtDate(f.from)} to ${fmtDate(f.to)}${f.dept ? ' · ' + f.dept : ''}${f.freq ? ' · ' + FREQ[f.freq] : ''}${f.group ? ' · ' + (f.group === 'floor' ? 'Floor' : 'Maintenance') : ''}`;
+  const sub = `${fmtDate(f.from)} to ${fmtDate(f.to)}${f.dept ? ' · ' + f.dept : ''}${f.freq ? ' · ' + FREQ[f.freq] : ''}${f.group ? ' · ' + ({ floor: 'Floor', maintenance: 'Maintenance', supervisor: 'Supervisors' }[f.group] || f.group) : ''}`;
   const sumTable = (title, list) => `<section class="card flush"><h2 style="padding:16px 20px 0;margin:0">${title}</h2><div class="tablewrap"><table><thead><tr><th>${title.replace('By ', '')}</th><th>Done</th><th>Skipped</th><th>Missed</th><th>Excused</th><th>Completion</th></tr></thead><tbody>
     ${list.map((g) => `<tr><td>${esc(g.k)}</td><td>${g.d}</td><td>${g.s}</td><td class="${g.m ? 't-bad' : ''}">${g.m}</td><td class="muted">${g.e}</td><td class="${pctCls(g.p)}" style="font-weight:700">${pctTxt(g.p)}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No checks in this range.</td></tr>'}</tbody></table></div></section>`;
   app.innerHTML = officeShell('/reports', `
   <div class="head"><div><h1>Reports</h1><p class="muted" style="margin:4px 0 0">Compliance summary: how many check periods were done, skipped or missed. Machine-down and not-in-use skips are excused and don't count against completion. The current period only counts once it's done or over.</p></div>${exportBtns}</div>
   ${reportTabs('compliance')}
-  ${rangeForm(f, selOpt('dept', [['', 'All departments'], ...core.depts.map((d) => [d, d])], f.dept, 'Department') + selOpt('freq', [['', 'All intervals'], ...FREQ_ORDER.map((x) => [x, FREQ[x]])], f.freq, 'Interval') + selOpt('group', [['', 'Floor and maintenance'], ['floor', 'Floor'], ['maintenance', 'Maintenance']], f.group, 'Done by'))}
+  ${rangeForm(f, selOpt('dept', [['', 'All departments'], ...core.depts.map((d) => [d, d])], f.dept, 'Department') + selOpt('freq', [['', 'All intervals'], ...FREQ_ORDER.map((x) => [x, FREQ[x]])], f.freq, 'Interval') + selOpt('group', [['', 'Everyone'], ['floor', 'Floor'], ['maintenance', 'Maintenance'], ['supervisor', 'Supervisors']], f.group, 'Done by'))}
   <section class="grid g4">
     <div class="card tile"><span class="small muted">Completion</span><span class="n ${pctCls(tot.p)}">${pctTxt(tot.p)}</span><span class="small muted">${esc(sub)}</span></div>
     <div class="card tile"><span class="small muted">Periods done</span><span class="n">${tot.d}</span></div>
@@ -1876,6 +1952,180 @@ route('/reports/repairs', async () => {
     <h2>Problems reported</h2>${pTable(['When', 'Machine', 'Set to', 'Problem', 'Reported by'], P.map((p) => [esc(fmtTime(p.created_at)), esc(p.asset_id), esc(ST[p.new_status] || p.new_status || '') + (p.loto ? ' · LOTO' : ''), (p.category ? `<b>${esc(p.category)}</b> · ` : '') + esc(p.description), esc(p.reported_by)]))}
     <h2>Repairs and work logged</h2>${pTable(['Date', 'Machine', 'Type', 'What was done', 'By'], L.map((l) => [esc(fmtDate(l.done_on)), esc(l.asset_id), esc(LOG_KIND[l.kind] || l.kind), esc(l.title) + (l.notes ? `<br><span class="muted">${esc(l.notes)}</span>` : ''), esc(l.done_by)]))}`));
 }, { admin: true });
+
+// ---------------------------------------------------------------- monthly OSHA self-inspection
+// One per department (Welding, Machine Shop, Pre-Fab to start). Owned by Building Safety, shared with the department,
+// so that department's supervisor sees it; Building Safety sees them all. Due by the 3rd Thursday of the month.
+// Answers are Yes / No / N/A (N/A passes). A No needs a comment and sends the inspection to Exceptions as a failed item.
+const ssiDepts = (a) => (a.shared || []).filter((d) => d !== a.department);
+const ssiDue = () => !!(core && core.ssiStatus && core.ssiStatus.some((s) => s.state === 'due'));
+async function ssiSupervisors() {
+  try { return await q(sb.rpc('self_inspection_supervisors')); } catch (e) { return []; }
+}
+
+route('/safety', async () => {
+  app.innerHTML = officeShell('/safety', '<div class="loading">Loading…</div>');
+  await loadCore();
+  const list = core.assets.filter((a) => a.isSSI && a.status !== 'retired').sort((x, y) => ssiDepts(x).join().localeCompare(ssiDepts(y).join()));
+  const st = core.ssiStatus;
+  const ids = st.map((s) => s.checklist_id);
+  const [drafts, past, sups] = await Promise.all([
+    ids.length ? q(sb.from('inspection_drafts').select('checklist_id,period_start,answers,saved_by,saved_at').in('checklist_id', ids)) : [],
+    ids.length ? q(sb.from('inspections').select('checklist_id,period_start,performed_by,performed_at,result,answers').in('checklist_id', ids).order('performed_at', { ascending: false }).limit(200)) : [],
+    ssiSupervisors(),
+  ]);
+  const supOf = (d) => sups.filter((x) => (x.departments || []).includes(d)).map((x) => x.name);
+  const nNo = (r) => (r.answers || []).filter((x) => x.answer === 'no').length;
+  const doneText = (r) => `${fmtDate(String(r.performed_at).slice(0, 10))} by ${r.performed_by}${nNo(r) ? ` · ${nNo(r)} item${nNo(r) > 1 ? 's' : ''} No` : ''}`;
+  const monthName = st[0] ? new Date(st[0].period_start + 'T12:00').toLocaleDateString('en-US', { month: 'long', year: 'numeric' }) : '';
+  const due = st[0] ? st[0].due_by : null;
+  const rows = list.map((a) => {
+    const s = st.find((x) => x.asset_id === a.id);
+    if (!s) return '';
+    const dr = drafts.find((x) => x.checklist_id === s.checklist_id && x.period_start === s.period_start);
+    const mine = past.filter((r) => r.checklist_id === s.checklist_id);
+    const cur = mine.find((r) => r.period_start === s.period_start);
+    const prev = mine.find((r) => r.period_start < s.period_start);
+    const late = s.state === 'due' && shopToday() > s.due_by;
+    const status = cur ? chip(nNo(cur) ? `Done – ${nNo(cur)} No` : 'Done', nNo(cur) ? 'c-info' : 'c-ok') + `<div class="tiny muted" style="margin-top:4px">${esc(doneText(cur))}</div>`
+      : dr ? chip(late ? 'Late – in progress' : 'In progress', late ? 'c-bad' : 'c-warn') + `<div class="tiny muted" style="margin-top:4px">${Object.keys(dr.answers || {}).length} answered · saved ${esc(fmtTime(dr.saved_at))} by ${esc(dr.saved_by)}</div>`
+      : chip(late ? 'Missed' : 'Not started', late ? 'c-bad' : 'c-acc');
+    const depts = ssiDepts(a);
+    const who = depts.flatMap(supOf);
+    return `<tr><td><b class="tag">${esc(depts.join(', ') || a.location)}</b><div class="tiny muted">${esc(a.id)}</div></td>
+      <td>${who.length ? esc(who.join(', ')) : '<span class="t-warn small">No supervisor set</span>'}</td>
+      <td>${status}</td>
+      <td class="small muted">${prev ? esc(doneText(prev)) : 'None yet'}</td>
+      <td style="white-space:nowrap"><a class="btn sm ${cur ? '' : 'primary'}" href="#/safety/${s.checklist_id}">${cur ? 'View / redo' : dr ? 'Continue' : 'Start'}</a> <a class="btn sm" href="#/machine/${encodeURIComponent(a.id)}">History</a></td></tr>`;
+  }).join('');
+  const have = new Set(list.flatMap(ssiDepts));
+  const canAdd = core.depts.filter((d) => d !== 'Building Safety' && !have.has(d));
+  app.innerHTML = officeShell('/safety', `
+  <div class="head"><div><h1>Monthly OSHA Self-Inspection</h1><p class="muted" style="margin:4px 0 0">One per department, done by its supervisor. Owned by Building Safety.</p></div>
+    ${due ? chip(`${monthName} · due ${fmtDate(due)}`, 'c-acc') : ''}</div>
+  ${list.length ? `<section class="card flush"><div class="tablewrap"><table><thead><tr><th>Department</th><th>Supervisor</th><th>${esc(monthName)}</th><th>Last month</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></section>`
+    : '<div class="card muted">No self-inspections are set up for your departments.</div>'}
+  <p class="small muted" style="margin:0">Due by the 3rd Thursday of each month. The supervisor gets an email the Monday 10 days before, and a reminder the Monday of the due week if it isn't done by the Friday before (Building Safety is copied). Not submitted by the due date: it's recorded as missed and shows on Exceptions.</p>
+  ${isAdmin() ? `<section class="card stack"><h2>Add self-inspection for a department</h2>
+    <p class="small muted" style="margin:0">Copies the same form to the department. Its supervisor gets the emails, and Building Safety stays the owner. To stop one, mark it Inactive on its page.</p>
+    ${canAdd.length ? `<div class="row" style="gap:8px" role="group" aria-label="Department">${canAdd.map((d, i) => `<button type="button" class="pill" data-adddept="${esc(d)}" aria-pressed="${i === 0}">${esc(d)}${supOf(d).length ? ' · ' + esc(supOf(d).join(', ')) : ' · no supervisor'}</button>`).join('')}</div>
+    <div class="row"><button type="button" class="btn primary" id="ssiadd">Add self-inspection</button><span class="small muted" id="ssihint"></span></div>` : '<p class="muted" style="margin:0">Every department has one.</p>'}</section>
+  <section class="card stack"><h2>Email preview</h2><p class="small muted" style="margin:0">Sends this month's emails for every department to you only (or the test address on Admin › Email), so you can see them before the real ones go out.</p>
+    <div class="row"><button type="button" class="btn" data-ssiprev="notice">Email me the due notice</button><button type="button" class="btn" data-ssiprev="reminder">Email me the reminder</button></div></section>` : ''}`, await exceptionBadge());
+  let pick = canAdd[0];
+  const hint = () => { const h = $('#ssihint'); if (h) h.textContent = pick && !supOf(pick).length ? `${pick} has no supervisor yet. Emails start once one is set on Admin › Logins.` : ''; };
+  hint();
+  $$('[data-adddept]').forEach((b) => b.addEventListener('click', () => { pick = b.dataset.adddept; $$('[data-adddept]').forEach((x) => x.setAttribute('aria-pressed', String(x === b))); hint(); }));
+  $$('[data-ssiprev]').forEach((b) => b.addEventListener('click', () => busy(b, async () => {
+    const { data, error } = await sb.functions.invoke('notify', { body: { action: 'self_inspection_preview', kind: b.dataset.ssiprev } });
+    if (error) { let m = errMsg(error); try { const j = await error.context.json(); if (j && j.error) m = j.error; } catch (_) { /* keep message */ } throw new Error(m); }
+    if (data && data.error) throw new Error(data.error);
+    toast(`${data.emails || 0} preview email${data.emails === 1 ? '' : 's'} sent.`);
+  })));
+  const addBtn = $('#ssiadd');
+  if (addBtn) addBtn.addEventListener('click', () => busy(addBtn, async () => {
+    if (!pick) return;
+    const id = await q(sb.rpc('create_self_inspection', { p_department: pick }));
+    toast(`Added ${id} for ${pick}`);
+    render();
+  }));
+}, { sup: true });
+
+route('/safety/([0-9a-f-]{36})', async (cid) => {
+  app.innerHTML = officeShell('/safety', '<div class="loading">Loading…</div>');
+  await loadCore();
+  const s = core.ssiStatus.find((x) => x.checklist_id === cid);
+  const a = s && core.assetById[s.asset_id];
+  if (!s || !a) { app.innerHTML = officeShell('/safety', '<div class="err">This self-inspection isn\'t one of yours, or it isn\'t active.</div><a class="btn" href="#/safety">Back</a>'); return; }
+  const [[cl], items, drafts] = await Promise.all([
+    q(sb.from('checklists').select('*').eq('id', cid)),
+    q(sb.from('checklist_items').select('*').eq('checklist_id', cid).order('seq')),
+    q(sb.from('inspection_drafts').select('*').eq('checklist_id', cid).eq('period_start', s.period_start)),
+  ]);
+  const dr = drafts[0];
+  const ans = {}; // seq -> {response, note}
+  Object.entries((dr && dr.answers) || {}).forEach(([k, v]) => { if (items.some((it) => it.seq === Number(k))) ans[k] = { response: v.response || '', note: v.note || '' }; });
+  const w = getWorker();
+  const depts = ssiDepts(a);
+  const secs = [];
+  items.forEach((it) => { let sec = secs.find((x) => x.name === (it.area || '')); if (!sec) secs.push(sec = { name: it.area || '', items: [] }); sec.items.push(it); });
+  const btn = (seq, v, cls, label) => `<button type="button" class="${cls}" data-a="${v}" aria-pressed="${ans[seq] && ans[seq].response === v}">${label}</button>`;
+  const firstOpen = secs.findIndex((sec) => sec.items.some((it) => !ans[it.seq]));
+  app.innerHTML = officeShell('/safety', `<a href="#/safety" style="font-weight:600;text-decoration:none">← Safety self-inspection</a>
+  <div class="head"><div><div class="small muted" style="font-weight:600">${esc(a.id)} · ${esc(cl.doc_id)} · Rev ${cl.revision} · Owner: ${esc(a.department)}${cl.approved_by ? ' · approved by ' + esc(cl.approved_by) : ''}</div>
+    <h1 style="margin-top:4px">${esc(cl.title)}</h1></div>
+    ${s.state === 'done' ? chip(`Submitted ${fmtDate(String(s.done_at).slice(0, 10))} by ${s.done_by}`, 'c-ok') : chip('Due by ' + fmtDate(s.due_by), shopToday() > s.due_by ? 'c-bad' : 'c-acc')}</div>
+  ${s.state === 'done' ? `<div class="notice">This month's inspection is already submitted. Submitting again adds a second record for ${esc(new Date(s.period_start + 'T12:00').toLocaleDateString('en-US', { month: 'long' }))}; the first one is kept. <a href="#/machine/${encodeURIComponent(a.id)}">See it with all answers</a>.</div>` : ''}
+  ${dr ? `<div class="notice small">Picked up where ${esc(dr.saved_by)} left off (${esc(fmtTime(dr.saved_at))}).</div>` : ''}
+  <form id="ssif" class="stack" style="gap:18px">
+    <section class="card grid g4">
+      <label>Department<input value="${esc(depts.join(', '))}" readonly style="background:var(--bg)"></label>
+      <label>Supervisor<input value="${esc(w ? w.name : '')}" readonly style="background:var(--bg)"></label>
+      <label>Date<input value="${esc(fmtDate(shopToday()))}" readonly style="background:var(--bg)"></label>
+      <label>Area / Room<input name="area" value="${esc(dr ? dr.area : '')}" placeholder="e.g. Weld bays 1–6"></label>
+      <p class="small muted" style="grid-column:1/-1;margin:0">Audit performed by <b>${esc(w ? w.name : '')}</b> (your login). Department, supervisor and date fill in on their own.</p>
+    </section>
+    <div class="row"><div class="bar" style="flex:1 1 300px"><div id="pbar" style="width:0"></div></div><b id="prog" class="small"></b></div>
+    ${secs.map((sec, si) => `<details class="card flush ssi-sec" ${si === (firstOpen < 0 ? 0 : firstOpen) ? 'open' : ''}><summary><span>${esc(sec.name || 'Items')}</span><span class="small muted" style="font-family:Inter,sans-serif;font-weight:600" data-secprog="${si}"></span></summary>
+      ${sec.items.map((it) => `<div class="ssi-item${ans[it.seq] && ans[it.seq].response === 'no' ? ' no' : ''}" data-item="${it.seq}">
+        <div class="txt"><b class="muted" style="min-width:28px">${it.seq}</b><span>${esc(it.prompt)}${it.criteria ? `<span class="small muted"> · ${esc(it.criteria)}</span>` : ''}</span></div>
+        <div class="yn sm" role="group" aria-label="Item ${it.seq}">${btn(it.seq, 'yes', 'ok', 'Yes')}${btn(it.seq, 'no', 'bad', 'No')}${it.input_type === 'yesnona' ? btn(it.seq, 'na', 'na', 'N/A') : ''}</div>
+        <input data-note aria-label="Item ${it.seq} comment" value="${esc(ans[it.seq] ? ans[it.seq].note : '')}" placeholder="${ans[it.seq] && ans[it.seq].response === 'no' ? 'Comment required for No: where, and what is being done' : 'Comment (optional)'}">
+      </div>`).join('')}</details>`).join('')}
+    <label>Other notes (optional)<textarea name="notes" rows="2">${esc(dr ? dr.notes : '')}</textarea></label>
+    <div class="row">
+      <button class="btn primary big" type="submit" id="ssisub" disabled>Submit inspection</button>
+      <button class="btn big" type="button" id="ssisave">Save and finish later</button>
+      <span class="small muted" style="flex:1 1 260px">Every item needs Yes, No or N/A. A No needs a comment. Any No sends this to Exceptions as "at least one item failed."</span>
+    </div>
+  </form>`, await exceptionBadge());
+  const update = () => {
+    const n = items.filter((it) => ans[it.seq] && ans[it.seq].response).length;
+    $('#prog').textContent = `${n} of ${items.length} answered · ${items.filter((it) => ans[it.seq] && ans[it.seq].response === 'no').length} No · ${items.filter((it) => ans[it.seq] && ans[it.seq].response === 'na').length} N/A`;
+    $('#pbar').style.width = Math.round((n / (items.length || 1)) * 100) + '%';
+    $('#ssisub').disabled = n < items.length;
+    secs.forEach((sec, si) => { const el = $(`[data-secprog="${si}"]`); const k = sec.items.filter((it) => ans[it.seq] && ans[it.seq].response).length; el.textContent = k === sec.items.length ? `All ${k} answered` : `${k} of ${sec.items.length}`; });
+  };
+  update();
+  $$('[data-item]').forEach((box) => {
+    const seq = box.dataset.item;
+    $$('[data-a]', box).forEach((b) => b.addEventListener('click', () => {
+      ans[seq] = { response: b.dataset.a, note: (ans[seq] && ans[seq].note) || $('[data-note]', box).value };
+      $$('[data-a]', box).forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+      const no = b.dataset.a === 'no';
+      box.classList.toggle('no', no);
+      const n = $('[data-note]', box);
+      n.placeholder = no ? 'Comment required for No: where, and what is being done' : 'Comment (optional)';
+      if (no) n.focus();
+      update();
+    }));
+    $('[data-note]', box).addEventListener('input', (e) => { if (ans[seq]) ans[seq].note = e.target.value; else ans[seq] = { response: '', note: e.target.value }; });
+  });
+  const saveDraft = async () => {
+    const f = formData($('#ssif'));
+    const keep = {}; Object.entries(ans).forEach(([k, v]) => { if (v.response || (v.note || '').trim()) keep[k] = { response: v.response, note: (v.note || '').trim() }; });
+    await q(sb.from('inspection_drafts').upsert({ checklist_id: cid, period_start: s.period_start, answers: keep, area: f.area || '', notes: f.notes || '', saved_by: getWorker().name, saved_at: new Date().toISOString() }));
+  };
+  $('#ssisave').addEventListener('click', (e) => busy(e.target, async () => { await saveDraft(); toast('Saved. Pick it up from Safety self-inspection.'); location.hash = '#/safety'; }));
+  $('#ssif').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const missing = items.find((it) => !ans[it.seq] || !ans[it.seq].response);
+    if (missing) { toast(`Item ${missing.seq} needs an answer`, true); return; }
+    const noNote = items.find((it) => ans[it.seq].response === 'no' && !(ans[it.seq].note || '').trim());
+    if (noNote) { const box = $(`[data-item="${noNote.seq}"]`); box.closest('details').open = true; $('[data-note]', box).focus(); toast(`Item ${noNote.seq}: add a comment for the No`, true); return; }
+    const f = formData(e.target);
+    const answers = items.map((it) => ({ seq: it.seq, area: it.area, prompt: it.prompt, criteria: it.criteria, answer: ans[it.seq].response === 'no' ? 'no' : 'yes', response: ans[it.seq].response, note: (ans[it.seq].note || '').trim() }));
+    const failed = answers.filter((x) => x.answer === 'no');
+    const notes = [f.area ? 'Area / Room: ' + f.area : '', 'Department: ' + depts.join(', '), f.notes || ''].filter(Boolean).join('\n');
+    busy($('#ssisub'), async () => {
+      const worker = getWorker();
+      await q(sb.from('inspections').insert({ checklist_id: cid, performed_by: worker.name, result: failed.length ? 'fail' : 'pass', answers, notes }));
+      await q(sb.from('inspection_drafts').delete().eq('checklist_id', cid).eq('period_start', s.period_start));
+      toast(failed.length ? `Submitted. ${failed.length} item${failed.length > 1 ? 's' : ''} answered No – listed on Exceptions.` : 'Submitted. Thank you.');
+      location.hash = '#/safety';
+    });
+  });
+}, { sup: true });
 
 // ---------------------------------------------------------------- admin
 // A machine's departments are just the boxes checked. The first checked one (in department order) is stored as
@@ -2213,7 +2463,7 @@ route('/admin/checklist/(new|[0-9a-f-]{36})', async (cid) => {
       <label>Check<input data-f="prompt" data-i="${i}" value="${esc(it.prompt)}" required></label>
       <label>Pass if<input data-f="criteria" data-i="${i}" value="${esc(it.criteria)}" placeholder="e.g. Above 100 psi"></label></div>
       <div class="grid" style="grid-template-columns:minmax(0,1.2fr) repeat(3,minmax(0,1fr));gap:10px">
-      <label>Answer type<select data-f="input_type" data-i="${i}"><option value="yesno" ${it.input_type !== 'number' ? 'selected' : ''}>Yes / No</option><option value="number" ${it.input_type === 'number' ? 'selected' : ''}>Number (type a reading)</option></select></label>
+      <label>Answer type<select data-f="input_type" data-i="${i}"><option value="yesno" ${it.input_type !== 'number' && it.input_type !== 'yesnona' ? 'selected' : ''}>Yes / No</option><option value="yesnona" ${it.input_type === 'yesnona' ? 'selected' : ''}>Yes / No / N/A</option><option value="number" ${it.input_type === 'number' ? 'selected' : ''}>Number (type a reading)</option></select></label>
       ${it.input_type === 'number' ? `<label>Lowest OK<input type="number" step="any" data-f="min_value" data-i="${i}" value="${esc(it.min_value ?? '')}" placeholder="optional"></label>
       <label>Highest OK<input type="number" step="any" data-f="max_value" data-i="${i}" value="${esc(it.max_value ?? '')}" placeholder="optional"></label>
       <label>Unit<input data-f="unit" data-i="${i}" value="${esc(it.unit || '')}" placeholder="e.g. psi"></label>` : `<label>Passing answer<select data-f="pass_answer" data-i="${i}"><option value="yes" ${it.pass_answer !== 'no' ? 'selected' : ''}>Yes passes</option><option value="no" ${it.pass_answer === 'no' ? 'selected' : ''}>No passes</option></select></label>`}</div></div>`).join('');
@@ -2250,7 +2500,7 @@ route('/admin/checklist/(new|[0-9a-f-]{36})', async (cid) => {
     const clean = items.map((it) => {
       const num = it.input_type === 'number';
       const nv = (v) => (v === '' || v == null || !Number.isFinite(Number(v)) ? null : Number(v));
-      return { area: (it.area || '').trim(), prompt: (it.prompt || '').trim(), criteria: (it.criteria || '').trim(), manual_refs: it.manual_refs || [], input_type: num ? 'number' : 'yesno', unit: num ? ((it.unit || '').trim() || null) : null, min_value: num ? nv(it.min_value) : null, max_value: num ? nv(it.max_value) : null, pass_answer: !num && it.pass_answer === 'no' ? 'no' : 'yes' };
+      return { area: (it.area || '').trim(), prompt: (it.prompt || '').trim(), criteria: (it.criteria || '').trim(), manual_refs: it.manual_refs || [], input_type: num ? 'number' : it.input_type === 'yesnona' ? 'yesnona' : 'yesno', unit: num ? ((it.unit || '').trim() || null) : null, min_value: num ? nv(it.min_value) : null, max_value: num ? nv(it.max_value) : null, pass_answer: !num && it.pass_answer === 'no' ? 'no' : 'yes' };
     }).filter((it) => it.prompt);
     if (!clean.length) { toast('Add at least one item', true); return; }
     busy($('button[type=submit]', e.target), async () => {
@@ -2788,6 +3038,7 @@ route('/m/([^/?]+)', async (id) => {
   await loadCore();
   const a = core.assetById[id];
   if (!a) { app.innerHTML = floorShell('#/floor/pick', `<div class="err">No machine with tag ${esc(id)}.</div>`); return; }
+  if (a.isSSI) { app.innerHTML = floorShell('#/floor/pick', `<div class="err">${esc(a.name)} is done by the department supervisor in the office screens (Safety self-inspection), not on the tablets.</div>`); return; }
   const recent = await Promise.all([
     q(sb.from('inspections').select('performed_at,performed_by,frequency,result').eq('asset_id', id).order('performed_at', { ascending: false }).limit(3)),
     q(sb.from('problems').select('created_at,reported_by,description,new_status').eq('asset_id', id).order('created_at', { ascending: false }).limit(2)),
@@ -2833,6 +3084,7 @@ route('/m/([^/?]+)/check/([0-9a-f-]{36})', async (id, cid) => {
   const [cl] = await q(sb.from('checklists').select('*').eq('id', cid));
   const items = await q(sb.from('checklist_items').select('*').eq('checklist_id', cid).order('seq'));
   if (!a || !cl) throw new Error('Checklist not found');
+  if (a.isSSI) { location.replace('#/safety/' + cid); return; }
   const ans = {}; // seq -> {answer, note}
   const w = getWorker();
   const body = `

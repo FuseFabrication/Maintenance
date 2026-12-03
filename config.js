@@ -8,9 +8,13 @@ window.FUSE_CONFIG = {
   // Shop time zone. Must match 'America/New_York' in supabase/schema.sql.
   timeZone: "America/New_York",
 
-  // A shared tablet goes back to the "Who's doing the maintenance?"
-  // screen after this many minutes without a tap.
-  idleMinutes: 30,
+  // A tablet login signs itself out after this many minutes without a
+  // tap or keypress, so the next person signs in as themselves.
+  idleMinutes: 5,
+
+  // A "Still there?" warning with a countdown shows this many seconds
+  // before that sign-out. Any tap keeps the person signed in.
+  idleWarnSeconds: 60,
 
   // Employee numbers sign in as <number>@<loginDomain> in Supabase Auth.
   loginDomain: "fuse.example.com"
