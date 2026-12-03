@@ -98,7 +98,7 @@ function wrap(inner: string, s: Settings) {
   <div style="max-width:640px;margin:0 auto;padding:20px;font:14px/1.45 Arial,Helvetica,sans-serif;color:#1C1917">
   <div style="font-weight:700;font-size:16px;margin-bottom:12px">Fuse Asset Maintenance</div>
   <div style="background:#fff;border:1px solid #E7E5E4;border-radius:8px;padding:18px 20px">${inner}</div>
-  <div style="color:#78716C;font-size:12px;margin-top:12px">Sent by the maintenance site · <a href="${esc(s.site_url)}" style="color:#78716C">${esc(s.site_url)}</a>. To change what you receive, ask an admin (Admin › Email).</div>
+  <div style="color:#78716C;font-size:12px;margin-top:12px">Sent by the maintenance site · <a href="${esc(s.site_url)}" style="color:#78716C">${esc(s.site_url)}</a>. To change what you receive, ask an admin (Admin › Logins).</div>
   </div></body></html>`;
 }
 const link = (s: Settings, hash: string) => s.site_url.replace(/#.*$/, "").replace(/\/?$/, "/") + "#" + hash;
@@ -147,7 +147,7 @@ async function runAlerts(s: Settings) {
 }
 
 // ------------------------------------------------------------------ 11:30 exception report
-type Recipient = { user_id: string; email: string; name: string; role: string; departments: string[] | null; maintenance_all: boolean };
+type Recipient = { user_id: string; email: string; name: string; role: string; departments: string[] | null; maintenance_all: boolean; all_departments: boolean };
 type Report = {
   not_done: { asset_id: string; asset_name: string; department: string; title: string; last_done_at: string | null }[];
   new: { kind: string; asset_id: string; asset_name: string; department: string; title: string; frequency: string; period_start: string; occurred_at: string; detail: string | null; by_name: string | null }[];
@@ -155,13 +155,11 @@ type Report = {
   older_total: number;
 };
 
+// What a report covers comes from the boxes on Admin › Logins (same for admins and supervisors).
 function scopeOf(r: Recipient) {
-  // Admins with no departments ticked on Admin › Logins get the whole plant.
-  if (r.role === "admin" && !(r.departments || []).length && !r.maintenance_all) return { label: "All departments", short: "All departments" };
-  const parts = [...(r.departments || [])];
-  if (r.maintenance_all && !parts.includes("Maintenance")) parts.push("Maintenance");
-  const label = (r.departments || []).join(", ") + (r.maintenance_all ? `${(r.departments || []).length ? " plus " : ""}all maintenance checks plant-wide` : "");
-  return { label: label || "Your departments", short: parts.join(" / ") || "Maintenance" };
+  if (r.all_departments) return { label: "All departments", short: "All departments" };
+  const d = r.departments || [];
+  return { label: d.join(", "), short: d.join(" / ") };
 }
 const plural = (n: number, one: string, many = one + "s") => `${n} ${n === 1 ? one : many}`;
 
@@ -175,7 +173,7 @@ function buildReport(s: Settings, r: Recipient, d: Report, today: string) {
   const hdr = (label: string) => `<th align="left" style="padding:6px 8px;font-size:12px;color:#78716C;font-weight:normal;border-bottom:1px solid #E7E5E4">${label}</th>`;
   const td = (inner: string, w = "") => `<td valign="top" style="padding:8px;font-size:13px;border-bottom:1px solid #E7E5E4${w ? ";width:" + w : ""}">${inner}</td>`;
   const sub = (t: string) => `<div style="color:#78716C;font-size:12px;margin-top:2px">${esc(t)}</div>`;
-  const machine = (id: string, name: string, dept: string) => `<b>${esc(id)}</b> ${esc(name)}${(r.role === "admin" && !(r.departments || []).length && !r.maintenance_all) || (r.departments || []).length > 1 || r.maintenance_all ? sub(dept || "") : ""}`;
+  const machine = (id: string, name: string, dept: string) => `<b>${esc(id)}</b> ${esc(name)}${r.all_departments || (r.departments || []).length > 1 || r.maintenance_all ? sub(dept || "") : ""}`;
   const chip = (text: string, bg: string, fg: string) => `<span style="display:inline-block;background:${bg};color:${fg};font-size:12px;padding:2px 8px;border-radius:6px;font-weight:bold">${esc(text)}</span>`;
   const section = (chipHtml: string, title: string, note: string, head: string[], rows: string[]) => rows.length ? `
     <div style="margin:22px 0 6px;font-size:14px;font-weight:bold">${chipHtml}&nbsp; ${esc(title)}</div>
@@ -219,7 +217,7 @@ function buildReport(s: Settings, r: Recipient, d: Report, today: string) {
 </td></tr>
 <tr><td style="border-top:1px solid #E7E5E4;padding:12px 20px;font-size:12px;color:#78716C;line-height:1.6">
   "Machine down" and "not in use" skips close on their own and aren't listed. "Each day used" checks and down machines are left out of the not-done list.
-  You get this email because you ${r.role === "admin" ? ((r.departments || []).length || r.maintenance_all ? "are an admin set to " + esc(sc.label) + " on" : "are an admin on") : "supervise " + esc(sc.label) + " on"} the maintenance site. It's sent at ${s.digest_hour > 12 ? s.digest_hour - 12 : s.digest_hour}:${String(s.digest_minute).padStart(2, "0")} on workdays (not on shop holidays), and not at all when there's nothing to show. To change what you receive, ask an admin (Admin › Email).
+  You get this email because your login is set to ${esc(sc.label)} on the maintenance site. It's sent at ${s.digest_hour > 12 ? s.digest_hour - 12 : s.digest_hour}:${String(s.digest_minute).padStart(2, "0")} on workdays (not on shop holidays), and not at all when there's nothing to show. To change what you receive, ask an admin (Admin › Logins).
 </td></tr>
 </table></td></tr></table></body></html>`;
 
@@ -286,10 +284,10 @@ async function runDigest(s: Settings) {
 async function runPreview(s: Settings, admin: { user_id: string; email: string; name: string }, forUser: string | null, to: string) {
   const now = localParts();
   const uid = forUser || admin.user_id;
-  const { data: p, error } = await db.from("profiles").select("user_id,email,display_name,login_id,role,departments,maintenance_all").eq("user_id", uid).maybeSingle();
+  const { data: p, error } = await db.from("profiles").select("user_id,email,display_name,login_id,role,departments,maintenance_all,all_departments").eq("user_id", uid).maybeSingle();
   if (error) throw error;
   if (!p) return { error: "Login not found" };
-  const r: Recipient = { user_id: p.user_id, email: p.email || "", name: p.display_name || p.login_id, role: p.role, departments: p.departments, maintenance_all: p.maintenance_all };
+  const r: Recipient = { user_id: p.user_id, email: p.email || "", name: p.display_name || p.login_id, role: p.role, departments: p.departments, maintenance_all: p.maintenance_all, all_departments: p.all_departments };
   const { data: d, error: e2 } = await db.rpc("exception_report_for", { p_user: uid, p_since: await reportSince(now.date) });
   if (e2) throw e2;
   const m = buildReport(s, r, d as Report, now.date);

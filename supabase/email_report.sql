@@ -69,3 +69,14 @@ grant execute on function public.exception_report_for(uuid, timestamptz) to serv
 grant execute on function public.email_recipients(text, text, uuid) to service_role;
 grant execute on function public.notify_check_secret(text) to service_role;
 
+
+-- ---------------------------------------------------------------------------
+-- Logins boxes (same for admins and supervisors): Everything + departments.
+-- Maintenance ticked = Maintenance-dept machines + maintenance-assigned checks in every department.
+-- Nothing ticked = nothing. Applied in Supabase as migration "logins_everything_and_maintenance_box":
+--   * profiles.all_departments boolean
+--   * trigger profiles_sync_maintenance keeps maintenance_all = ('Maintenance' = any(departments))
+--   * user_can_see(): supervisors with all_departments see everything
+--   * report_includes(p_user, p_asset, p_checklist): admins limited to their boxes; nothing ticked = nothing
+--   * email_recipients() also returns all_departments
+-- See the migration in Supabase (Database > Migrations) for the full SQL.

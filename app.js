@@ -126,15 +126,17 @@ function makeSortable(table, id) {
       const a = th.querySelector('.sarrow'); if (a) a.textContent = st && st.col === i ? (st.dir > 0 ? '▲' : '▼') : '';
     });
     if (!st) return;
-    const tb = table.tBodies[0];
-    const rows = [...tb.rows].filter((r) => r.cells.length > 1);
     const val = (r) => { const c = r.cells[st.col]; return c ? String(c.dataset.sv != null ? c.dataset.sv : c.textContent).trim() : ''; };
-    rows.sort((a, b) => {
-      const x = val(a), y = val(b);
-      if (!x !== !y) return x ? -1 : 1; // blanks always last
-      return st.dir * x.localeCompare(y, undefined, { numeric: true, sensitivity: 'base' });
-    });
-    rows.forEach((r) => tb.appendChild(r));
+    // Each tbody sorts on its own, so grouped tables (e.g. Logins by role) keep their groups.
+    for (const tb of table.tBodies) {
+      const rows = [...tb.rows].filter((r) => r.cells.length > 1);
+      rows.sort((a, b) => {
+        const x = val(a), y = val(b);
+        if (!x !== !y) return x ? -1 : 1; // blanks always last
+        return st.dir * x.localeCompare(y, undefined, { numeric: true, sensitivity: 'base' });
+      });
+      rows.forEach((r) => tb.appendChild(r));
+    }
   };
   ths.forEach((th, i) => {
     if (th.hasAttribute('data-nosort') || !th.textContent.trim()) { th.setAttribute('data-nosort', ''); return; }
@@ -168,7 +170,7 @@ const isSup = () => profile && (profile.role === 'supervisor' || profile.role ==
 const isAdmin = () => profile && profile.role === 'admin';
 // Supervisors only see their own departments in the office screens (set on Admin > Logins).
 // Floor (tablet) screens are not limited, so a supervisor can still do any check on the floor.
-const isScoped = () => profile && profile.role === 'supervisor' && !isFloorRoute();
+const isScoped = () => profile && profile.role === 'supervisor' && !profile.all_departments && !isFloorRoute();
 const scopeDepts = () => (profile && profile.departments) || [];
 let maintCl = new Set(); // maintenance-group checklist ids (for supervisors who see all maintenance checks)
 const canSee = (assetId, checklistId) => {
@@ -458,7 +460,7 @@ route('/dash', async () => {
     .sort((x, y) => (x.due_by < y.due_by ? -1 : x.due_by > y.due_by ? 1 : FREQ_ORDER.indexOf(x.frequency) - FREQ_ORDER.indexOf(y.frequency))) : [];
   const today = shopToday();
   const todoHtml = !scoped ? '' : `<section class="card" aria-labelledby="tdh"><h2 id="tdh">Your to-do</h2>
-    ${!scopeDepts().length && !profile.maintenance_all ? '<p class="err">No departments are assigned to your login yet. Ask an admin to set them on Admin › Logins.</p>' : ''}
+    ${!scopeDepts().length ? '<p class="err">No departments are assigned to your login yet. Ask an admin to set them on Admin › Logins.</p>' : ''}
     ${down.length ? `<p style="margin:0 0 10px"><b class="t-bad">${down.length} down:</b> ${down.map((a) => `<a href="#/machine/${encodeURIComponent(a.id)}">${esc(a.id)}</a>`).join(', ')}</p>` : ''}
     ${exc.length ? `<p style="margin:0 0 10px"><b class="t-warn">${exc.length} exception${exc.length === 1 ? '' : 's'} to review</b> · <a href="#/exceptions">Review now</a></p>` : ''}
     <h3 style="margin:12px 0 6px;font-size:15px">Checks still open this period (${todo.length})</h3>
@@ -468,7 +470,7 @@ route('/dash', async () => {
     ${todo.length > 40 ? `<p class="small muted">+ ${todo.length - 40} more</p>` : ''}
   </section>`;
   const body = `
-  <div class="head"><div><h1>${scoped ? 'My departments' : 'Dashboard'}</h1><p class="muted" style="margin:4px 0 0">${fmtDate(shopToday())}${scoped ? ' · ' + esc([...scopeDepts(), ...(profile.maintenance_all ? ['maintenance checks plant-wide'] : [])].join(', ') || 'none assigned') : ''}</p></div>
+  <div class="head"><div><h1>${scoped ? 'My departments' : 'Dashboard'}</h1><p class="muted" style="margin:4px 0 0">${fmtDate(shopToday())}${scoped ? ' · ' + esc(scopeDepts().join(', ') || 'none assigned') : ''}</p></div>
     <div class="row"><a class="btn" href="#/exceptions">Exceptions</a><a class="btn" href="#/floor">Tablet check-in</a><a class="btn primary" href="#/map">Shop floor map</a></div></div>
   ${isAdmin() && (outLate.length || outSoon.length || outNoDate.length) ? `<div class="notice"><b>Outside inspections:</b> ${[outLate.length ? `<span class="t-bad" style="font-weight:700">${outLate.length} overdue</span>` : '', outSoon.length ? `${outSoon.length} due within 60 days` : '', outNoDate.length ? `${outNoDate.length} with no due date set` : ''].filter(Boolean).join(' · ')}${isAdmin() ? ` · <a href="#/outside">Open</a>` : ''}</div>` : ''}
   ${todoHtml}
@@ -1981,24 +1983,33 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
     const depts = (await q(sb.from('departments').select('name').order('sort'))).map((d) => d.name);
     const ppl = await q(sb.from('people').select('name,employee_number,active'));
     const byNum = {}; ppl.forEach((x) => { if (x.employee_number) byNum[x.employee_number.toLowerCase()] = x; });
-    content = `<section class="card"><p class="small muted" style="margin-top:0">Add people and their logins on the <a href="#/admin/people">People</a> tab (Create login / Reset password). Change a login's role and departments here. For an admin, departments only narrow their exception email. Tablet logins can only use the tablet screens. To stop someone signing in, deactivate them on People.</p></section>
-    <section class="card flush"><div class="tablewrap"><table id="ltab"><thead><tr><th>Login</th><th>Name</th><th>Role</th><th data-nosort>Departments</th><th data-nosort></th></tr></thead><tbody>
-    ${profs.map((p) => `<tr><td class="small" data-sv="${esc(p.login_id || '')}">${p.user_id === session.user.id ? esc(session.user.email) + ' (you)' : '<b>' + esc(p.login_id || '—') + '</b>'}${p.user_id === session.user.id ? '' : ''}</td>
-      <td>${esc((byNum[String(p.login_id || '').toLowerCase()] || {}).name || '— no matching employee number in People —')}<input type="hidden" data-pname="${p.user_id}" value="${esc(p.display_name)}"></td>
-      <td data-sv="${esc(p.role)}"><select data-prole="${p.user_id}" aria-label="Role">${['tablet', 'supervisor', 'admin'].map((r) => `<option ${r === p.role ? 'selected' : ''}>${r}</option>`).join('')}</select></td>
-      <td>${p.role === 'supervisor' || p.role === 'admin' ? `${p.role === 'admin' ? '<div class="small muted" style="margin-bottom:4px">For the exception email only. None ticked = whole plant. Admins still see everything on the site.</div>' : ''}<div class="row" style="gap:4px 12px;flex-wrap:wrap;max-width:420px">${depts.map((d) => `<label class="small" style="display:inline-flex;gap:4px;align-items:center;font-weight:400"><input type="checkbox" data-pdep="${p.user_id}" value="${esc(d)}" ${(p.departments || []).includes(d) ? 'checked' : ''}>${esc(d)}</label>`).join('')}
-        <label class="small" style="display:inline-flex;gap:4px;align-items:center;font-weight:600"><input type="checkbox" data-pmaint="${p.user_id}" ${p.maintenance_all ? 'checked' : ''}>All maintenance checks (plant-wide)</label></div>` : '<span class="muted small">—</span>'}</td>
-      <td><button class="btn sm" data-psave="${p.user_id}">Save</button></td></tr>`).join('')}</tbody></table></div></section>`;
+    const nm = (p) => (byNum[String(p.login_id || '').toLowerCase()] || {}).name || p.display_name || p.login_id || '—';
+    const box = (attr, uid, val, on, label, extra = '') => `<label class="small" style="display:inline-flex;gap:4px;align-items:center;font-weight:${attr === 'data-pall' ? 700 : 400}"><input type="checkbox" ${attr}="${uid}" ${val != null ? `value="${esc(val)}"` : ''} ${on ? 'checked' : ''}>${esc(label)}${extra}</label>`;
+    const row = (p) => {
+      const office = p.role === 'supervisor' || p.role === 'admin';
+      const all = !!p.all_departments;
+      return `<tr><td class="small" data-sv="${esc(p.login_id || '')}"><b>${esc(p.login_id || '—')}</b></td>
+      <td data-sv="${esc(nm(p))}">${esc(nm(p))}${p.user_id === session.user.id ? ' <span class="small muted">(you)</span>' : ''}<input type="hidden" data-pname="${p.user_id}" value="${esc(p.display_name)}"></td>
+      <td><select data-prole="${p.user_id}" aria-label="Role">${['tablet', 'supervisor', 'admin'].map((r) => `<option ${r === p.role ? 'selected' : ''}>${r}</option>`).join('')}</select></td>
+      <td>${office ? `${box('data-pall', p.user_id, null, all, 'Everything')}<div class="row" data-pdeps="${p.user_id}" style="gap:4px 12px;flex-wrap:wrap;max-width:480px;margin-top:2px;${all ? 'opacity:.4' : ''}">${depts.map((d) => box('data-pdep', p.user_id, d, !all && (p.departments || []).includes(d), d, d === 'Maintenance' ? ' <span class="muted" style="font-size:11px">(+ its biweekly-and-longer checks in every dept)</span>' : '')).join('')}</div>` : '<span class="muted small">— tablet screens only</span>'}</td>
+      <td data-sv="${esc(office ? p.email || '' : '')}">${office ? `<input type="email" data-pemail="${p.user_id}" value="${esc(p.email || '')}" placeholder="name@fusefab.com" aria-label="Email address" style="min-width:200px">` : '<span class="muted small">—</span>'}</td>
+      <td><button class="btn sm" data-psave="${p.user_id}">Save</button></td></tr>`;
+    };
+    const groups = [['admin', 'Admins'], ['supervisor', 'Supervisors'], ['tablet', 'Tablet']];
+    content = `<section class="card"><p class="small muted" style="margin-top:0">Add people and their logins on the <a href="#/admin/people">People</a> tab (Create login / Reset password). Change a login's role, departments and email here. Everything = every department. Maintenance includes its biweekly-and-longer checks in every department. Whatever is ticked is what the person sees and what their exception email covers. Nothing ticked = nothing, and no email. Admins still see everything on the site. Tablet logins only use the tablet screens and get no email. To stop someone signing in, deactivate them on People.</p></section>
+    <section class="card flush"><div class="tablewrap"><table id="ltab"><thead><tr><th>Login</th><th>Name</th><th data-nosort>Role</th><th data-nosort>Departments</th><th>Email address</th><th data-nosort></th></tr></thead>
+    ${groups.map(([r, label]) => { const list = profs.filter((p) => p.role === r).sort((a, b) => nm(a).localeCompare(nm(b))); return list.length ? `<tbody><tr class="grp"><td colspan="6" class="small muted" style="background:var(--grey-bg);font-weight:700">${label} (${list.length})</td></tr>${list.map(row).join('')}</tbody>` : ''; }).join('')}
+    </table></div></section>`;
   } else if (tab === 'email') {
     const [es, profs, ppl, logRows] = await Promise.all([
       q(sb.from('email_settings').select('*').eq('id', 1).single()),
-      q(sb.from('profiles').select('user_id,login_id,display_name,role,departments,maintenance_all,email,notify_digest').in('role', ['supervisor', 'admin'])),
+      q(sb.from('profiles').select('user_id,login_id,display_name,role,departments,maintenance_all,all_departments,email,notify_digest').in('role', ['supervisor', 'admin'])),
       q(sb.from('people').select('name,employee_number')),
       q(sb.from('email_log').select('created_at,kind,to_address,intended_for,subject,status,error,test').in('kind', ['digest', 'preview', 'test']).order('created_at', { ascending: false }).limit(25)),
     ]);
     const byNum = {}; ppl.forEach((x) => { if (x.employee_number) byNum[x.employee_number.toLowerCase()] = x.name; });
     const nm = (p) => byNum[String(p.login_id || '').toLowerCase()] || p.display_name || p.login_id || '—';
-    const scope = (p) => [...(p.departments || []), ...(p.maintenance_all ? ['all maintenance checks'] : [])].join(', ') || (p.role === 'admin' ? 'All departments' : '<span class="t-bad">No departments set</span>');
+    const scope = (p) => p.all_departments ? 'Everything' : (p.departments || []).join(', ') || '<span class="t-bad">Nothing ticked: no report</span>';
     profs.sort((a, b) => (a.role === b.role ? nm(a).localeCompare(nm(b)) : a.role === 'admin' ? -1 : 1));
     const me = profs.find((p) => p.user_id === session.user.id) || {};
     const hh = es.digest_hour, mm = String(es.digest_minute ?? 0).padStart(2, '0');
@@ -2134,12 +2145,25 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
   }
   if (tab === 'logins') {
     makeSortable($('#ltab'), 'logins');
+    $$('[data-pall]').forEach((c) => c.addEventListener('change', () => {
+      const wrap = $(`[data-pdeps="${c.dataset.pall}"]`);
+      if (c.checked) $$('input', wrap).forEach((x) => { x.checked = false; });
+      wrap.style.opacity = c.checked ? '.4' : '';
+    }));
+    $$('[data-pdep]').forEach((c) => c.addEventListener('change', () => {
+      const all = $(`[data-pall="${c.dataset.pdep}"]`);
+      if (c.checked && all.checked) { all.checked = false; $(`[data-pdeps="${c.dataset.pdep}"]`).style.opacity = ''; }
+    }));
     $$('[data-psave]').forEach((b) => b.addEventListener('click', () => busy(b, async () => {
       const uid = b.dataset.psave;
       const upd = { role: $(`[data-prole="${uid}"]`).value, display_name: $(`[data-pname="${uid}"]`).value.trim() };
-      if ($(`[data-pmaint="${uid}"]`)) {
-        upd.departments = $$(`[data-pdep="${uid}"]`).filter((c) => c.checked).map((c) => c.value);
-        upd.maintenance_all = $(`[data-pmaint="${uid}"]`).checked;
+      // Tablet rows have no boxes or email; their stored settings are left as they are.
+      if ($(`[data-pall="${uid}"]`)) {
+        upd.all_departments = $(`[data-pall="${uid}"]`).checked;
+        upd.departments = upd.all_departments ? [] : $$(`[data-pdep="${uid}"]`).filter((c) => c.checked).map((c) => c.value);
+        const addr = $(`[data-pemail="${uid}"]`).value.trim();
+        if (addr && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr)) { toast('That email address doesn\'t look right.', true); return; }
+        upd.email = addr || null;
       }
       await q(sb.from('profiles').update(upd).eq('user_id', uid));
       if (uid === session.user.id) profile = null;
