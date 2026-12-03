@@ -9,19 +9,21 @@ alter table public.email_settings drop constraint if exists email_settings_diges
 alter table public.email_settings add constraint email_settings_digest_minute_chk check (digest_minute between 0 and 59);
 update public.email_settings set digest_hour = 11, digest_minute = 30 where id = 1;
 
--- Admins can limit their own report to chosen departments (empty/null = whole plant).
-alter table public.profiles add column if not exists report_departments text[];
-create or replace function public.report_includes(p_user uuid, p_asset text)
+-- Admins: the department boxes on Admin > Logins (same as supervisors) narrow their exception email.
+-- None ticked = whole plant. What admins see on the site is unchanged.
+create or replace function public.report_includes(p_user uuid, p_asset text, p_checklist uuid)
 returns boolean language sql stable security definer set search_path = public as $$
   select coalesce((
-    select case when pr.role = 'admin' and coalesce(cardinality(pr.report_departments), 0) > 0 then
-        exists (select 1 from public.assets a where a.id = p_asset and a.department = any(pr.report_departments))
-        or exists (select 1 from public.asset_departments d where d.asset_id = p_asset and d.department = any(pr.report_departments))
+    select case when pr.role = 'admin' and (coalesce(cardinality(pr.departments), 0) > 0 or pr.maintenance_all) then
+        exists (select 1 from public.assets a where a.id = p_asset and a.department = any(pr.departments))
+        or exists (select 1 from public.asset_departments d where d.asset_id = p_asset and d.department = any(pr.departments))
+        or (pr.maintenance_all and p_checklist is not null and exists (
+              select 1 from public.checklists c where c.id = p_checklist and c.assigned_group = 'maintenance'))
       else true end
     from public.profiles pr where pr.user_id = p_user), true)
 $$;
-revoke all on function public.report_includes(uuid, text) from public, anon, authenticated;
-grant execute on function public.report_includes(uuid, text) to service_role;
+revoke all on function public.report_includes(uuid, text, uuid) from public, anon, authenticated;
+grant execute on function public.report_includes(uuid, text, uuid) to service_role;
 
 -- Everything one person's report needs, limited to what they can see on the site:
 --   not_done    – today's daily checks with no check or skip yet ("each day used" checks
@@ -33,7 +35,7 @@ returns jsonb language sql stable security definer set search_path = public as $
   with ex as (
     select e.* from public.v_exceptions e
     where e.review_status = 'needs_review' and public.user_can_see(p_user, e.asset_id, e.checklist_id)
-      and public.report_includes(p_user, e.asset_id)
+      and public.report_includes(p_user, e.asset_id, e.checklist_id)
   ), fresh as (
     select * from ex where occurred_at >= p_since
   ), nd as (
@@ -42,7 +44,7 @@ returns jsonb language sql stable security definer set search_path = public as $
       and s.asset_status not in ('down', 'retired')
       and s.title not ilike '%each day used%'
       and public.user_can_see(p_user, s.asset_id, s.checklist_id)
-      and public.report_includes(p_user, s.asset_id)
+      and public.report_includes(p_user, s.asset_id, s.checklist_id)
   )
   select jsonb_build_object(
     'not_done', coalesce((select jsonb_agg(jsonb_build_object('asset_id', asset_id, 'asset_name', asset_name, 'department', department,
@@ -67,3 +69,14 @@ grant execute on function public.exception_report_for(uuid, timestamptz) to serv
 grant execute on function public.email_recipients(text, text, uuid) to service_role;
 grant execute on function public.notify_check_secret(text) to service_role;
 
+
+-- ---------------------------------------------------------------------------
+-- Logins boxes (same for admins and supervisors): Everything + departments.
+-- Maintenance ticked = Maintenance-dept machines + maintenance-assigned checks in every department.
+-- Nothing ticked = nothing. Applied in Supabase as migration "logins_everything_and_maintenance_box":
+--   * profiles.all_departments boolean
+--   * trigger profiles_sync_maintenance keeps maintenance_all = ('Maintenance' = any(departments))
+--   * user_can_see(): supervisors with all_departments see everything
+--   * report_includes(p_user, p_asset, p_checklist): admins limited to their boxes; nothing ticked = nothing
+--   * email_recipients() also returns all_departments
+-- See the migration in Supabase (Database > Migrations) for the full SQL.
