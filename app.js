@@ -1981,26 +1981,24 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
     const depts = (await q(sb.from('departments').select('name').order('sort'))).map((d) => d.name);
     const ppl = await q(sb.from('people').select('name,employee_number,active'));
     const byNum = {}; ppl.forEach((x) => { if (x.employee_number) byNum[x.employee_number.toLowerCase()] = x; });
-    content = `<section class="card"><p class="small muted" style="margin-top:0">Add people and their logins on the <a href="#/admin/people">People</a> tab (Create login / Reset password). Change a login's role and a supervisor's departments here. Tablet logins can only use the tablet screens. To stop someone signing in, deactivate them on People.</p></section>
-    <section class="card flush"><div class="tablewrap"><table id="ltab"><thead><tr><th>Login</th><th>Name</th><th>Role</th><th data-nosort>Supervisor departments</th><th data-nosort></th></tr></thead><tbody>
+    content = `<section class="card"><p class="small muted" style="margin-top:0">Add people and their logins on the <a href="#/admin/people">People</a> tab (Create login / Reset password). Change a login's role and departments here. For an admin, departments only narrow their exception email. Tablet logins can only use the tablet screens. To stop someone signing in, deactivate them on People.</p></section>
+    <section class="card flush"><div class="tablewrap"><table id="ltab"><thead><tr><th>Login</th><th>Name</th><th>Role</th><th data-nosort>Departments</th><th data-nosort></th></tr></thead><tbody>
     ${profs.map((p) => `<tr><td class="small" data-sv="${esc(p.login_id || '')}">${p.user_id === session.user.id ? esc(session.user.email) + ' (you)' : '<b>' + esc(p.login_id || '—') + '</b>'}${p.user_id === session.user.id ? '' : ''}</td>
       <td>${esc((byNum[String(p.login_id || '').toLowerCase()] || {}).name || '— no matching employee number in People —')}<input type="hidden" data-pname="${p.user_id}" value="${esc(p.display_name)}"></td>
       <td data-sv="${esc(p.role)}"><select data-prole="${p.user_id}" aria-label="Role">${['tablet', 'supervisor', 'admin'].map((r) => `<option ${r === p.role ? 'selected' : ''}>${r}</option>`).join('')}</select></td>
-      <td>${p.role === 'supervisor' ? `<div class="row" style="gap:4px 12px;flex-wrap:wrap;max-width:420px">${depts.map((d) => `<label class="small" style="display:inline-flex;gap:4px;align-items:center;font-weight:400"><input type="checkbox" data-pdep="${p.user_id}" value="${esc(d)}" ${(p.departments || []).includes(d) ? 'checked' : ''}>${esc(d)}</label>`).join('')}
+      <td>${p.role === 'supervisor' || p.role === 'admin' ? `${p.role === 'admin' ? '<div class="small muted" style="margin-bottom:4px">For the exception email only. None ticked = whole plant. Admins still see everything on the site.</div>' : ''}<div class="row" style="gap:4px 12px;flex-wrap:wrap;max-width:420px">${depts.map((d) => `<label class="small" style="display:inline-flex;gap:4px;align-items:center;font-weight:400"><input type="checkbox" data-pdep="${p.user_id}" value="${esc(d)}" ${(p.departments || []).includes(d) ? 'checked' : ''}>${esc(d)}</label>`).join('')}
         <label class="small" style="display:inline-flex;gap:4px;align-items:center;font-weight:600"><input type="checkbox" data-pmaint="${p.user_id}" ${p.maintenance_all ? 'checked' : ''}>All maintenance checks (plant-wide)</label></div>` : '<span class="muted small">—</span>'}</td>
       <td><button class="btn sm" data-psave="${p.user_id}">Save</button></td></tr>`).join('')}</tbody></table></div></section>`;
   } else if (tab === 'email') {
-    const [es, profs, ppl, logRows, deptRows] = await Promise.all([
+    const [es, profs, ppl, logRows] = await Promise.all([
       q(sb.from('email_settings').select('*').eq('id', 1).single()),
-      q(sb.from('profiles').select('user_id,login_id,display_name,role,departments,maintenance_all,email,notify_digest,report_departments').in('role', ['supervisor', 'admin'])),
+      q(sb.from('profiles').select('user_id,login_id,display_name,role,departments,maintenance_all,email,notify_digest').in('role', ['supervisor', 'admin'])),
       q(sb.from('people').select('name,employee_number')),
       q(sb.from('email_log').select('created_at,kind,to_address,intended_for,subject,status,error,test').in('kind', ['digest', 'preview', 'test']).order('created_at', { ascending: false }).limit(25)),
-      q(sb.from('departments').select('name,sort').order('sort')),
     ]);
-    const deptNames = deptRows.map((d) => d.name);
     const byNum = {}; ppl.forEach((x) => { if (x.employee_number) byNum[x.employee_number.toLowerCase()] = x.name; });
     const nm = (p) => byNum[String(p.login_id || '').toLowerCase()] || p.display_name || p.login_id || '—';
-    const scope = (p) => p.role === 'admin' ? 'All departments' : [...(p.departments || []), ...(p.maintenance_all ? ['all maintenance checks'] : [])].join(', ') || '<span class="t-bad">No departments set</span>';
+    const scope = (p) => [...(p.departments || []), ...(p.maintenance_all ? ['all maintenance checks'] : [])].join(', ') || (p.role === 'admin' ? 'All departments' : '<span class="t-bad">No departments set</span>');
     profs.sort((a, b) => (a.role === b.role ? nm(a).localeCompare(nm(b)) : a.role === 'admin' ? -1 : 1));
     const me = profs.find((p) => p.user_id === session.user.id) || {};
     const hh = es.digest_hour, mm = String(es.digest_minute ?? 0).padStart(2, '0');
@@ -2021,8 +2019,8 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
         <button class="btn" id="es-testmail">Send a test email</button>
         <label class="row" style="gap:6px;align-items:center;margin:0"><select id="es-pv" aria-label="Whose report to preview">${profs.map((p) => `<option value="${p.user_id}" ${p.user_id === session.user.id ? 'selected' : ''}>${esc(nm(p))}</option>`).join('')}</select><button class="btn" id="es-preview">Preview their report</button></label></div>
       <p class="small muted" style="margin:8px 0 0">Test emails and previews go to the test address, or to your own email below if there isn't one${me.email ? ` (${esc(me.email)})` : ''}. A preview shows that person's report as of right now and goes only to you.</p></section>
-    <section class="card flush"><div style="padding:16px 22px 4px"><h2 style="margin:0">Who gets it</h2><p class="small muted" style="margin:4px 0 0">Supervisor and admin logins. A supervisor's departments are set on the <a href="#/admin/logins">Logins</a> tab. Admins can pick which departments their own report covers here; leave them all unticked for the whole plant.</p></div><div class="tablewrap"><table id="etab"><thead><tr><th>Name</th><th>Role</th><th>Sees</th><th>Email address</th><th>Gets the report</th><th data-nosort></th></tr></thead><tbody>
-    ${profs.map((p) => `<tr><td data-sv="${esc(nm(p))}"><b>${esc(nm(p))}</b>${p.user_id === session.user.id ? ' <span class="small muted">(you)</span>' : ''}</td><td data-sv="${esc(p.role)}">${esc(p.role)}</td><td class="small">${p.role === 'admin' ? `<div class="small muted" style="margin-bottom:4px">Report covers (none ticked = all departments):</div><div style="display:flex;flex-wrap:wrap;gap:2px 12px">${deptNames.map((d) => `<label style="display:flex;gap:4px;align-items:center;font-weight:400;margin:0"><input type="checkbox" data-erd="${p.user_id}" value="${esc(d)}" ${(p.report_departments || []).includes(d) ? 'checked' : ''}> ${esc(d)}</label>`).join('')}</div>` : scope(p)}</td>
+    <section class="card flush"><div style="padding:16px 22px 4px"><h2 style="margin:0">Who gets it</h2><p class="small muted" style="margin:4px 0 0">Supervisor and admin logins. Departments are set on the <a href="#/admin/logins">Logins</a> tab, for admins too; an admin with none ticked gets the whole plant.</p></div><div class="tablewrap"><table id="etab"><thead><tr><th>Name</th><th>Role</th><th>Sees</th><th>Email address</th><th>Gets the report</th><th data-nosort></th></tr></thead><tbody>
+    ${profs.map((p) => `<tr><td data-sv="${esc(nm(p))}"><b>${esc(nm(p))}</b>${p.user_id === session.user.id ? ' <span class="small muted">(you)</span>' : ''}</td><td data-sv="${esc(p.role)}">${esc(p.role)}</td><td class="small">${scope(p)}</td>
       <td data-sv="${esc(p.email || '')}"><input type="email" data-eaddr="${p.user_id}" value="${esc(p.email || '')}" placeholder="name@fusefab.com" aria-label="Email address" style="min-width:220px"></td>
       <td data-sv="${p.notify_digest ? 1 : 0}"><input type="checkbox" data-edig="${p.user_id}" ${p.notify_digest ? 'checked' : ''} aria-label="Gets the report"></td>
       <td><button class="btn sm" data-esave="${p.user_id}">Save</button></td></tr>`).join('') || '<tr><td colspan="6" class="muted">No supervisor or admin logins yet.</td></tr>'}</tbody></table></div></section>
@@ -2176,8 +2174,6 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
       const uid = b.dataset.esave, addr = $(`[data-eaddr="${uid}"]`).value.trim();
       if (addr && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr)) { toast('That email address doesn\'t look right.', true); return; }
       const upd = { email: addr || null, notify_digest: $(`[data-edig="${uid}"]`).checked };
-      const picks = $$(`[data-erd="${uid}"]`);
-      if (picks.length) { const chosen = picks.filter((x) => x.checked).map((x) => x.value); upd.report_departments = chosen.length ? chosen : null; }
       await q(sb.from('profiles').update(upd).eq('user_id', uid));
       toast('Saved'); render();
     })));
