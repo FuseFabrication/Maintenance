@@ -237,7 +237,7 @@ function getWorker() {
 function query() { return new URLSearchParams((location.hash.split('?')[1]) || ''); }
 function isFloorRoute(p) { p = p || currentPath(); return p.startsWith('/floor') || p.startsWith('/m/'); }
 // Tablet logins can only use the tablet screens (checks, machine list, shop map).
-const tabletAllowed = (p) => isFloorRoute(p) || p === '/map';
+const tabletAllowed = (p) => isFloorRoute(p) || p === '/map' || p === '/help';
 
 // Tablet logins sign themselves out after a period with no use, so the next person signs in as themselves.
 // A "Still there?" countdown shows first; any tap or keypress keeps them signed in.
@@ -274,6 +274,7 @@ async function idleSignOut() {
   if (signingOut) return;
   signingOut = true;
   closeIdleWarning();
+  closeHelpDrawer();
   $$('dialog[open]').forEach((d) => d.close());
   try { await sb.auth.signOut(); } catch (e) { /* signed out locally anyway */ }
   session = null; profile = null; person = null;
@@ -387,7 +388,7 @@ async function render() {
   }
   location.replace('#/');
 }
-window.addEventListener('hashchange', render);
+window.addEventListener('hashchange', () => { document.body.classList.remove('printing-help'); render(); });
 
 // ------------------------------------------------------------------ shells
 function officeShell(active, body, badge) {
@@ -400,6 +401,7 @@ function officeShell(active, body, badge) {
   if (isAdmin()) nav.push(['/manual-pages', 'Manual pages']);
   if (isAdmin()) nav.push(['/outside', 'Outside inspections']);
   if (isAdmin()) nav.push(['/admin', 'Admin']);
+  nav.push(['/help', '<span class="row" style="gap:8px"><span class="helpq sm" aria-hidden="true">?</span>Help</span>']);
   return `<div class="office">
   <nav class="side" aria-label="Main">
     <div class="brand"><a href="#/dash" class="homelogo" aria-label="Fuse Fabrication &amp; Machine – home"><img src="logo-fuse.png" alt="Fuse Fabrication &amp; Machine"></a><span>Asset Maintenance</span></div>
@@ -420,6 +422,7 @@ function floorShell(back, body) {
       ${w ? `<span class="who">Signed in as <b>${esc(w.name)}</b></span>` : ''}
       ${currentPath() !== '/map' ? '<a href="#/map">Shop map</a>' : '<a href="#/floor/pick">Machine list</a>'}
       ${isSup() || profile.role !== 'tablet' ? '<a href="#/dash">Office view</a>' : ''}
+      ${currentPath() === '/help' ? '' : '<button type="button" class="helpq" data-helpopen="" aria-label="Help for this screen" title="Help">?</button>'}
       <button type="button" class="link" data-signout>Sign out</button>
     </div>
   </header>
@@ -541,7 +544,7 @@ route('/dash', async () => {
     ${todo.length > 40 ? `<p class="small muted">+ ${todo.length - 40} more</p>` : ''}
   </section>`;
   const body = `
-  <div class="head"><div><h1>${scoped ? 'My departments' : 'Dashboard'}</h1><p class="muted" style="margin:4px 0 0">${fmtDate(shopToday())}${scoped ? ' · ' + esc(scopeDepts().join(', ') || 'none assigned') : ''}</p></div>
+  <div class="head"><div><h1>${scoped ? 'My departments' : 'Dashboard'}${helpLink('dashboard')}</h1><p class="muted" style="margin:4px 0 0">${fmtDate(shopToday())}${scoped ? ' · ' + esc(scopeDepts().join(', ') || 'none assigned') : ''}</p></div>
     <div class="row"><a class="btn" href="#/exceptions">Exceptions</a><a class="btn" href="#/floor">Tablet check-in</a><a class="btn primary" href="#/map">Shop floor map</a></div></div>
   ${isAdmin() && (outLate.length || outSoon.length || outNoDate.length) ? `<div class="notice"><b>Outside inspections:</b> ${[outLate.length ? `<span class="t-bad" style="font-weight:700">${outLate.length} overdue</span>` : '', outSoon.length ? `${outSoon.length} due within 60 days` : '', outNoDate.length ? `${outNoDate.length} with no due date set` : ''].filter(Boolean).join(' · ')}${isAdmin() ? ` · <a href="#/outside">Open</a>` : ''}</div>` : ''}
   ${todoHtml}
@@ -613,7 +616,7 @@ route('/outside', async () => {
   const nm = (id) => (core.assetById[id] ? core.assetById[id].name : '');
   const opts = core.assets.filter((a) => a.status !== 'retired').map((a) => `<option value="${esc(a.id)}">${esc(a.id)} · ${esc(a.name)}</option>`).join('');
   app.innerHTML = officeShell('/outside', `
-  <div class="head"><div><h1>Outside inspections</h1><p class="muted" style="margin:4px 0 0">Inspections done by an outside company. Log each visit and attach the vendor's report.</p></div>
+  <div class="head"><div><h1>Outside inspections${helpLink('outside')}</h1><p class="muted" style="margin:4px 0 0">Inspections done by an outside company. Log each visit and attach the vendor's report.</p></div>
     <div class="row"><a class="btn primary" href="#/outside/log">Log a visit</a></div></div>
   <section class="card flush"><div class="tablewrap"><table><thead><tr><th>Machine</th><th>Service</th><th>Vendor</th><th>Last done</th><th>Next due</th><th></th></tr></thead><tbody>
   ${rows.map(({ p, l, st }) => `<tr>
@@ -652,7 +655,7 @@ route('/outside/log', async () => {
   const first = plans.find((p) => p.id === pre);
   const nm = (id) => (core.assetById[id] ? core.assetById[id].name : '');
   app.innerHTML = officeShell('/outside', `
-  <div class="head"><div><h1>Log an outside inspection</h1><p class="muted" style="margin:4px 0 0">One report can cover several machines. Tick each one the visit covered and the report is attached to all of them.</p></div>
+  <div class="head"><div><h1>Log an outside inspection${helpLink('outside')}</h1><p class="muted" style="margin:4px 0 0">One report can cover several machines. Tick each one the visit covered and the report is attached to all of them.</p></div>
     <div class="row"><a class="btn" href="#/outside">Cancel</a></div></div>
   <form id="lf" class="card stack">
     <fieldset class="stack" style="border:0;padding:0;margin:0"><legend style="font-weight:600;font-size:14px;margin-bottom:6px">Machines covered</legend>
@@ -753,7 +756,7 @@ route('/departments', async () => {
       ${sharedIn.length ? `<div class="small muted">Shared: ${sharedIn.map((a) => esc(a.name)).join(', ')}</div>` : ''}
       <a href="#/machines?dept=${encodeURIComponent(d)}" style="font-weight:600;text-decoration:none">View machines →</a></section>`;
   }).join('');
-  app.innerHTML = officeShell('/departments', `<div class="head"><div><h1>Departments</h1><p class="muted" style="margin:4px 0 0">Shared machines show under every department that uses them but are checked once.</p></div></div>
+  app.innerHTML = officeShell('/departments', `<div class="head"><div><h1>Departments${helpLink('machines')}</h1><p class="muted" style="margin:4px 0 0">Shared machines show under every department that uses them but are checked once.</p></div></div>
     <div class="grid g3">${cards}</div>`, exc.length);
 });
 
@@ -789,7 +792,7 @@ route('/machines', async () => {
         <td>${inactiveView ? '<span class="muted">Inactive – no checks due</span>' : other.length ? (due.length ? `<span class="t-warn" style="font-weight:600">${due.map((c) => FREQ[c.frequency]).join(', ')} due</span>` : '<span class="t-ok">Up to date</span>') : '<span class="muted">None set up</span>'}</td></tr>`;
       }).join('')}</tbody></table></div></section>`;
   }).join('');
-  const body = `<div class="head"><div><h1>Machines</h1><p class="muted" style="margin:4px 0 0">${act.length} machines · ${counts.running} running · ${counts.limited} limited · ${counts.down} down · <span class="clipwrap" style="margin:0">${CLIP}</span> manual uploaded</p></div>
+  const body = `<div class="head"><div><h1>Machines${helpLink('machines')}</h1><p class="muted" style="margin:4px 0 0">${act.length} machines · ${counts.running} running · ${counts.limited} limited · ${counts.down} down · <span class="clipwrap" style="margin:0">${CLIP}</span> manual uploaded</p></div>
     ${isAdmin() ? '<a class="btn primary" href="#/admin/asset/new">+ Add machine</a>' : ''}</div>
   <form id="mf" class="row">
     <label class="sr" for="mq">Search</label><input id="mq" name="q" type="search" placeholder="Search tag, name, model or serial" value="${esc(qs.get('q') || '')}" style="flex:1 1 260px;max-width:380px">
@@ -852,7 +855,7 @@ route('/machine/([^/?]+)', async (id) => {
   const yn = (v) => (v === true ? 'Yes' : v === false ? 'No' : '—');
   const body = `
   <nav aria-label="Breadcrumb" class="small" style="font-weight:600"><a href="#/machines?dept=${encodeURIComponent(a.department || '')}" style="text-decoration:none">${esc(a.department || 'Machines')}</a> / ${esc(a.id)}</nav>
-  <div class="head"><div class="stack" style="gap:6px"><div class="row"><h1>${esc(a.id)} · ${esc(a.name)}${clipIcon(a)}</h1>${statusChip(a.status)}</div>
+  <div class="head"><div class="stack" style="gap:6px"><div class="row"><h1>${esc(a.id)} · ${esc(a.name)}${clipIcon(a)}${helpLink('machines')}</h1>${statusChip(a.status)}</div>
     <span class="muted">${esc([a.department ? a.department + ' department' : '', a.manufacturer, a.model, a.serial ? 'Serial ' + a.serial : ''].filter(Boolean).join(' · '))}</span></div>
     <div class="row">${isAdmin() ? `<a class="btn" href="#/admin/asset/${encodeURIComponent(id)}">Edit machine</a>` : ''}<a class="btn primary" href="#/m/${encodeURIComponent(id)}">Open on shop floor</a></div></div>
   ${a.needs_review ? `<div class="notice small"><b>Needs review:</b> ${esc(a.notes || 'Some details are missing.')}</div>` : ''}
@@ -1103,7 +1106,7 @@ route('/exceptions', async () => {
   const skipTotal = Object.values(reasons).reduce((s, n) => s + n, 0);
   const sel = (name, opts, val, label) => `<label class="sr" for="f-${name}">${label}</label><select id="f-${name}" name="${name}">${opts.map(([v, t]) => `<option value="${v}" ${String(v) === String(val) ? 'selected' : ''}>${t}</option>`).join('')}</select>`;
   const body = `
-  <div class="head"><div><h1>Exceptions</h1><p class="muted" style="margin:4px 0 0">Checks that were skipped, missed, or done with a failed item. Machine down and not-in-use skips close automatically; the rest need a supervisor's review.${isScoped() ? ' Showing your departments only.' : ''}</p></div>
+  <div class="head"><div><h1>Exceptions${helpLink('exceptions')}</h1><p class="muted" style="margin:4px 0 0">Checks that were skipped, missed, or done with a failed item. Machine down and not-in-use skips close automatically; the rest need a supervisor's review.${isScoped() ? ' Showing your departments only.' : ''}</p></div>
     <button class="btn" type="button" id="csv">Export CSV</button></div>
   <section class="grid g4">
     <div class="card tile"><span class="small muted">Needs review</span><span class="n t-warn">${needs.length}</span><span class="small muted">last ${f.days} days</span></div>
@@ -1281,7 +1284,7 @@ route('/manual-pages', async () => {
   await loadCore();
   const rows = await loadManualPages(true);
   const body = `
-  <div class="head"><div><h1>Manual pages</h1><p class="muted" style="margin:4px 0 0">Pictures of the manual pages behind the checklist items. They show on the check screen under each item. Only signed-in people can see them.</p></div></div>
+  <div class="head"><div><h1>Manual pages${helpLink('manuals')}</h1><p class="muted" style="margin:4px 0 0">Pictures of the manual pages behind the checklist items. They show on the check screen under each item. Only signed-in people can see them.</p></div></div>
   <section class="card stack">
     <h2>Upload page pictures</h2>
     <p class="small muted" style="margin:0">Pick all the picture files at once. Each file name tells the site which page it is (for example <b>accurpress-ed5__p151.jpg</b>), so there is nothing to type.</p>
@@ -1346,7 +1349,7 @@ route('/reports/completed', async () => {
   const machines = new Set(rows.map((x) => x.asset_id)).size;
   const sel = (name, opts, val, label) => `<label class="sr" for="r-${name}">${label}</label><select id="r-${name}" name="${name}">${opts.map(([v, t]) => `<option value="${esc(v)}" ${String(v) === String(val) ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>`;
   const body = `
-  <div class="head"><div><h1>Reports</h1><p class="muted" style="margin:4px 0 0">Every completed check: what was done, when, and by whom. Skipped and missed checks are on the Exceptions page.</p></div>
+  <div class="head"><div><h1>Reports${helpLink('reports')}</h1><p class="muted" style="margin:4px 0 0">Every completed check: what was done, when, and by whom. Skipped and missed checks are on the Exceptions page.</p></div>
     <div class="row"><button class="btn" type="button" id="csv">Export CSV (Excel)</button><button class="btn primary" type="button" id="pdf">Open PDF</button></div></div>
   ${reportTabs('completed')}
   <section class="grid g4">
@@ -1432,7 +1435,7 @@ route('/reports/checks', async () => {
       : selOpt('dept', [['', 'Pick a department…'], ...core.depts.map((d) => [d, d])], f.dept, 'Department')}
     ${selOpt('detail', [['full', 'Every question and answer'], ['summary', 'Summary only']], f.detail, 'PDF detail')}
   </form>`;
-  const head = (btns) => `<div class="head"><div><h1>Reports</h1><p class="muted" style="margin:4px 0 0">Check history for one machine or a whole department over a date range, split by interval: every check done, failed, skipped or missed.</p></div>${btns}</div>
+  const head = (btns) => `<div class="head"><div><h1>Reports${helpLink('reports')}</h1><p class="muted" style="margin:4px 0 0">Check history for one machine or a whole department over a date range, split by interval: every check done, failed, skipped or missed.</p></div>${btns}</div>
   ${reportTabs('checks')}`;
   const wire = () => $$('#rf select, #rf input').forEach((s) => s.addEventListener('change', () => {
     const d = formData($('#rf'));
@@ -1671,7 +1674,7 @@ route('/reports', async () => {
   const st = { range: 'last_month', by: 'dept', fmt: 'xlsx' };
 
   app.innerHTML = officeShell('/reports', `
-  <div class="head"><div><h1>Reports</h1><p class="muted" style="margin:4px 0 0">${admin ? 'All departments' : 'Your departments: ' + esc(scopeDepts().join(', ') || 'none assigned')} · last 30 days at a glance</p></div></div>
+  <div class="head"><div><h1>Reports${helpLink('reports')}</h1><p class="muted" style="margin:4px 0 0">${admin ? 'All departments' : 'Your departments: ' + esc(scopeDepts().join(', ') || 'none assigned')} · last 30 days at a glance</p></div></div>
   ${reportTabs('')}
   <section class="grid g4">
     ${tile('Checks done', insM.length.toLocaleString(), `${fmtShort(from30)} to ${fmtShort(today)}`)}
@@ -1807,7 +1810,7 @@ route('/reports/compliance', async () => {
   const sumTable = (title, list) => `<section class="card flush"><h2 style="padding:16px 20px 0;margin:0">${title}</h2><div class="tablewrap"><table><thead><tr><th>${title.replace('By ', '')}</th><th>Done</th><th>Skipped</th><th>Missed</th><th>Excused</th><th>Completion</th></tr></thead><tbody>
     ${list.map((g) => `<tr><td>${esc(g.k)}</td><td>${g.d}</td><td>${g.s}</td><td class="${g.m ? 't-bad' : ''}">${g.m}</td><td class="muted">${g.e}</td><td class="${pctCls(g.p)}" style="font-weight:700">${pctTxt(g.p)}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No checks in this range.</td></tr>'}</tbody></table></div></section>`;
   app.innerHTML = officeShell('/reports', `
-  <div class="head"><div><h1>Reports</h1><p class="muted" style="margin:4px 0 0">Compliance summary: how many check periods were done, skipped or missed. Machine-down and not-in-use skips are excused and don't count against completion. The current period only counts once it's done or over.</p></div>${exportBtns}</div>
+  <div class="head"><div><h1>Reports${helpLink('reports')}</h1><p class="muted" style="margin:4px 0 0">Compliance summary: how many check periods were done, skipped or missed. Machine-down and not-in-use skips are excused and don't count against completion. The current period only counts once it's done or over.</p></div>${exportBtns}</div>
   ${reportTabs('compliance')}
   ${rangeForm(f, selOpt('dept', [['', 'All departments'], ...core.depts.map((d) => [d, d])], f.dept, 'Department') + selOpt('freq', [['', 'All intervals'], ...FREQ_ORDER.map((x) => [x, FREQ[x]])], f.freq, 'Interval') + selOpt('group', [['', 'Everyone'], ['floor', 'Floor'], ['maintenance', 'Maintenance'], ['supervisor', 'Supervisors']], f.group, 'Done by'))}
   <section class="grid g4">
@@ -1873,7 +1876,7 @@ route('/reports/safety', async () => {
   const years = []; for (let y = Number(today.slice(0, 4)); y >= 2026; y--) years.push(y);
   const fails = ins.filter((x) => x.result === 'fail');
   app.innerHTML = officeShell('/reports', `
-  <div class="head"><div><h1>Reports</h1><p class="muted" style="margin:4px 0 0">Safety equipment log: monthly tests (exit lights 30-second test, eyewash inspection) and the annual test for every exit light and eyewash station. ✓ = passed, with date and initials.</p></div>${exportBtns}</div>
+  <div class="head"><div><h1>Reports${helpLink('reports')}</h1><p class="muted" style="margin:4px 0 0">Safety equipment log: monthly tests (exit lights 30-second test, eyewash inspection) and the annual test for every exit light and eyewash station. ✓ = passed, with date and initials.</p></div>${exportBtns}</div>
   ${reportTabs('safety')}
   <form id="rf" class="row">${selOpt('year', years.map((y) => [y, y]), year, 'Year')}</form>
   <section class="card flush"><div class="tablewrap"><table><thead><tr><th>Unit</th>${months.map((m) => `<th>${mName(m)}</th>`).join('')}<th>Annual test</th></tr></thead><tbody>
@@ -1935,7 +1938,7 @@ route('/reports/vehicles', async () => {
   const mi = (v) => (v == null ? '—' : Number(v).toLocaleString());
   const sub = `${fmtDate(f.from)} to ${fmtDate(f.to)}`;
   app.innerHTML = officeShell('/reports', `
-  <div class="head"><div><h1>Reports</h1><p class="muted" style="margin:4px 0 0">Vehicles and trailers: miles driven (from pre-trip and service odometer readings), pre-trips done, oil and tire service, and plate renewals.</p></div>${exportBtns}</div>
+  <div class="head"><div><h1>Reports${helpLink('reports')}</h1><p class="muted" style="margin:4px 0 0">Vehicles and trailers: miles driven (from pre-trip and service odometer readings), pre-trips done, oil and tire service, and plate renewals.</p></div>${exportBtns}</div>
   ${reportTabs('vehicles')}
   ${rangeForm(f)}
   <section class="grid g4">
@@ -2003,7 +2006,7 @@ route('/reports/repairs', async () => {
   const sub = `${fmtDate(f.from)} to ${fmtDate(f.to)}${f.dept ? ' · ' + f.dept : ''}`;
   const ST = { down: 'Down', limited: 'Limited', running: 'Running' };
   app.innerHTML = officeShell('/reports', `
-  <div class="head"><div><h1>Reports</h1><p class="muted" style="margin:4px 0 0">Repairs and downtime: problems reported, hours each machine spent Down or Limited (from its status history), and repairs and other work logged.</p></div>${exportBtns}</div>
+  <div class="head"><div><h1>Reports${helpLink('reports')}</h1><p class="muted" style="margin:4px 0 0">Repairs and downtime: problems reported, hours each machine spent Down or Limited (from its status history), and repairs and other work logged.</p></div>${exportBtns}</div>
   ${reportTabs('repairs')}
   ${rangeForm(f, selOpt('dept', [['', 'All departments'], ...core.depts.map((d) => [d, d])], f.dept, 'Department'))}
   <section class="grid g4">
@@ -2085,7 +2088,7 @@ route('/safety', async () => {
   const have = new Set(list.flatMap(ssiDepts));
   const canAdd = core.depts.filter((d) => d !== 'Building Safety' && !have.has(d));
   app.innerHTML = officeShell('/safety', `
-  <div class="head"><div><h1>Monthly OSHA Self-Inspection</h1><p class="muted" style="margin:4px 0 0">One per department, done by its supervisor. Owned by Building Safety.</p></div>
+  <div class="head"><div><h1>Monthly OSHA Self-Inspection${helpLink('safety')}</h1><p class="muted" style="margin:4px 0 0">One per department, done by its supervisor. Owned by Building Safety.</p></div>
     ${due ? chip(`${monthName} · due ${fmtDate(due)}`, 'c-acc') : ''}</div>
   ${list.length ? `<section class="card flush"><div class="tablewrap"><table><thead><tr><th>Department</th><th>Supervisor</th><th>${esc(monthName)}</th><th>Last month</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></section>`
     : '<div class="card muted">No self-inspections are set up for your departments.</div>'}
@@ -2372,7 +2375,7 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
     <section class="card flush"><div style="padding:16px 22px 4px"><h2 style="margin:0">Recent emails</h2></div><div class="tablewrap sticky"><table><thead><tr><th>When</th><th>What</th><th>To</th><th>Subject</th><th>Result</th></tr></thead><tbody>
     ${logRows.filter((l) => l.to_address || l.status !== 'nothing_to_send' || l.kind === 'digest').map((l) => `<tr><td class="small">${esc(fmtTime(l.created_at))}</td><td class="small">${esc(KD[l.kind] || l.kind)}</td><td class="small">${esc(l.to_address || '—')}${l.intended_for && l.intended_for !== l.to_address ? `<div class="tiny muted">for ${esc(l.intended_for)}</div>` : ''}</td><td class="small">${esc(l.subject || '')}</td><td class="small">${chip(...(ST[l.status] || [l.status, 'c-grey']))}${l.error ? `<div class="tiny t-bad">${esc(l.error)}</div>` : ''}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">Nothing sent yet.</td></tr>'}</tbody></table></div></section>`;
   }
-  app.innerHTML = officeShell('/admin', `<div class="head"><h1>Admin</h1></div>
+  app.innerHTML = officeShell('/admin', `<div class="head"><h1>Admin${helpLink({ checklists: 'checklists', machines: 'admin-machines', people: 'people', logins: 'people' }[tab] || 'settings')}</h1></div>
     <div class="row" role="tablist">${tabs.map(([k, t]) => `<a role="tab" aria-selected="${k === tab}" class="pill" aria-pressed="${k === tab}" href="#/admin/${k}" style="display:inline-flex;align-items:center">${t}</a>`).join('')}</div>${content}`, await exceptionBadge());
 
   if (tab === 'people') {
@@ -2568,7 +2571,7 @@ route('/admin/checklist/(new|[0-9a-f-]{36})', async (cid) => {
     $$('#items [data-down]').forEach((b) => b.addEventListener('click', () => { const i = +b.dataset.down; [items[i + 1], items[i]] = [items[i], items[i + 1]]; draw(); }));
   };
   app.innerHTML = officeShell('/admin', `<a href="#/admin/checklists" style="font-weight:600;text-decoration:none">← Checklists</a>
-  <div class="head"><div><h1>${isNew ? 'New checklist' : 'Edit checklist'}</h1>${isNew ? '' : `<p class="muted" style="margin:4px 0 0">Currently Rev ${c.revision}, effective ${fmtDate(c.effective_date)}. Saving creates Rev ${c.revision + 1}; past records keep the wording they were answered against.</p>`}</div></div>
+  <div class="head"><div><h1>${isNew ? 'New checklist' : 'Edit checklist'}${helpLink('checklists')}</h1>${isNew ? '' : `<p class="muted" style="margin:4px 0 0">Currently Rev ${c.revision}, effective ${fmtDate(c.effective_date)}. Saving creates Rev ${c.revision + 1}; past records keep the wording they were answered against.</p>`}</div></div>
   <form id="clf" class="stack" style="gap:18px">
     <section class="card grid g3">
       <label>Machine<select name="asset_id" required ${isNew ? '' : 'disabled'}><option value="">Pick a machine</option>${core.assets.map((a) => `<option value="${esc(a.id)}" ${a.id === c.asset_id ? 'selected' : ''}>${esc(a.id)} – ${esc(a.name)}</option>`).join('')}</select></label>
@@ -2627,7 +2630,7 @@ route('/admin/asset/([^/?]+)', async (aid) => {
   const tri = (name, v) => `<select name="${name}"><option value="" ${v == null ? 'selected' : ''}>—</option><option value="true" ${v === true ? 'selected' : ''}>Yes</option><option value="false" ${v === false ? 'selected' : ''}>No</option></select>`;
   const inp = (label, name, v, extra) => `<label>${label}<input name="${name}" value="${esc(v ?? '')}" ${extra || ''}></label>`;
   app.innerHTML = officeShell('/admin', `<a href="#/admin/machines" style="font-weight:600;text-decoration:none">← Machines</a>
-  <h1>${isNew ? 'Add machine' : 'Edit ' + esc(a.id)}</h1>
+  <h1>${isNew ? 'Add machine' : 'Edit ' + esc(a.id)}${helpLink('admin-machines')}</h1>
   <form id="af" class="stack" style="gap:18px"><section class="card grid g3">
     ${inp('Fuse Asset ID', 'id', a.id, isNew ? 'required placeholder="FUSE-XXX-001" pattern="[A-Za-z0-9-]+"' : 'disabled')}
     ${inp('Name', 'name', a.name, 'required')}
@@ -3026,6 +3029,104 @@ route('/map', async () => {
 // ================================================================== SHOP FLOOR (tablet)
 
 // Landing: no name picker any more. The person is whoever signed in.
+
+// ------------------------------------------------------------------ help (user manual)
+// Content lives in help.js. Tablet logins see the floor sections, supervisors add theirs, admins see everything.
+const HELP_LEVELS = () => (isAdmin() ? ['floor', 'sup', 'admin'] : isSup() ? ['floor', 'sup'] : ['floor']);
+// "? How this works" link for the top of a screen; goes to that screen's how-to.
+const helpLink = (sec) => `<button type="button" class="helplink noprint" data-helpopen="${esc(sec)}"><span class="helpq sm" aria-hidden="true">?</span>How this works</button>`;
+// Help drawer: slides in over the current screen, so a check (or any form) in progress is left exactly as it is.
+// It sits outside #app, so nothing on the page re-renders or loses answers while it's open.
+const helpVisible = () => { const lv = HELP_LEVELS(); return (window.HELP || []).filter((h) => lv.includes(h.level)); };
+// Screens with unsaved typing: the drawer's "full Help page" link opens in a new tab there instead of leaving the screen.
+const onFormScreen = () => /^\/m\/[^/]+\/(check|skip|problem|log)/.test(currentPath()) || /^\/safety\/[0-9a-f-]{36}$/.test(currentPath()) || /^\/admin\/(checklist|asset)\//.test(currentPath()) || currentPath() === '/outside/log';
+function helpSecHtml(h) {
+  return `${h.intro ? `<p class="hintro">${h.intro}</p>` : ''}<ol class="hsteps">${h.steps.map((x) => `<li>${x}</li>`).join('')}</ol>
+    ${h.tips && h.tips.length ? `<div class="htips"><b>Good to know</b><ul>${h.tips.map((x) => `<li>${x}</li>`).join('')}</ul></div>` : ''}`;
+}
+let helpDlg = null;
+function closeHelpDrawer() { const d = helpDlg; helpDlg = null; if (d) { if (d.open) d.close(); d.remove(); } }
+function openHelpDrawer(sec) {
+  const list = helpVisible();
+  if (!list.length) return;
+  const cur = list.find((h) => h.id === sec) || list.find((h) => h.id === (profile.role === 'tablet' || isFloorRoute() || currentPath() === '/map' ? floorHelpFor() : 'dashboard')) || list[0];
+  if (!helpDlg) {
+    helpDlg = document.createElement('dialog');
+    helpDlg.className = 'helpdrawer';
+    helpDlg.setAttribute('aria-labelledby', 'hdTitle');
+    helpDlg.addEventListener('click', (e) => {
+      if (e.target === helpDlg) { closeHelpDrawer(); return; } // tap on the dimmed area
+      if (e.target.closest('[data-hclose]')) { closeHelpDrawer(); return; }
+      const a = e.target.closest('a[href^="#/help?s="]');
+      if (a && !a.hasAttribute('data-hfull')) { e.preventDefault(); openHelpDrawer(decodeURIComponent(a.getAttribute('href').split('s=')[1])); return; }
+      if (e.target.closest('[data-hfull]') && !onFormScreen()) closeHelpDrawer();
+    });
+    helpDlg.addEventListener('cancel', (e) => { e.preventDefault(); closeHelpDrawer(); });
+    document.body.appendChild(helpDlg);
+    helpDlg.showModal();
+  }
+  if (!helpDlg.open) helpDlg.showModal();
+  const groups = (window.HELP_GROUPS || []).filter((g) => list.some((h) => h.level === g.level));
+  const form = onFormScreen();
+  helpDlg.innerHTML = `<div class="hdhead"><div class="stack" style="gap:2px"><span class="tiny muted">Help</span><h2 id="hdTitle">${cur.title}</h2></div><button type="button" class="hdx" data-hclose aria-label="Close help">×</button></div>
+    <div class="hdbody">${helpSecHtml(cur)}</div>
+    <div class="hdfoot"><label class="small" style="font-weight:600">Other how-tos<select id="hdpick">${groups.map((g) => `<optgroup label="${esc(g.title)}">${list.filter((h) => h.level === g.level).map((h) => `<option value="${esc(h.id)}" ${h === cur ? 'selected' : ''}>${esc(h.title.replace(/<[^>]+>/g, ''))}</option>`).join('')}</optgroup>`).join('')}</select></label>
+      <div class="row" style="justify-content:space-between;gap:10px"><a class="small" data-hfull href="#/help?s=${encodeURIComponent(cur.id)}"${form ? ' target="_blank" rel="noopener"' : ''}>Full Help page (search, print)${form ? ' – opens in a new tab' : ''}</a><button type="button" class="btn primary" data-hclose>Close</button></div></div>`;
+  $('#hdpick', helpDlg).addEventListener('change', (e) => openHelpDrawer(e.target.value));
+  $('.hdbody', helpDlg).scrollTop = 0;
+}
+document.addEventListener('click', (e) => { const b = e.target.closest('[data-helpopen]'); if (!b || !profile) return; e.preventDefault(); openHelpDrawer(b.dataset.helpopen); });
+window.addEventListener('hashchange', closeHelpDrawer);
+// The floor header "?" opens the how-to for the screen you're on.
+function floorHelpFor() {
+  const p = currentPath();
+  if (p === '/map') return 'map';
+  if (/\/check\//.test(p)) return 'check';
+  if (/\/skip\//.test(p)) return 'skip';
+  if (/\/problem$/.test(p)) return 'problem';
+  if (/\/log$/.test(p)) return 'logwork';
+  if (p.startsWith('/m/')) return 'machine';
+  return 'find';
+}
+route('/help', async () => {
+  const levels = HELP_LEVELS();
+  const all = (window.HELP || []).filter((h) => levels.includes(h.level));
+  const groups = (window.HELP_GROUPS || []).filter((g) => levels.includes(g.level));
+  const want = query().get('s');
+  const secHtml = (h) => `<section class="card helpsec" id="help-${esc(h.id)}" data-help="${esc(h.id)}">
+    <h2>${h.title}</h2>${h.intro ? `<p class="hintro">${h.intro}</p>` : ''}
+    <ol class="hsteps">${h.steps.map((x) => `<li>${x}</li>`).join('')}</ol>
+    ${h.tips && h.tips.length ? `<div class="htips"><b>Good to know</b><ul>${h.tips.map((x) => `<li>${x}</li>`).join('')}</ul></div>` : ''}</section>`;
+  const body = `<div class="helpwrap">
+  <div class="head"><div><h1>Help</h1><p class="muted" style="margin:6px 0 0">How to use each part of Fuse Asset Maintenance${levels.length === 1 ? '' : levels.length === 2 ? ' (shop floor and supervisor screens)' : ' (all screens)'}.</p></div>
+    <div class="row noprint"><input type="search" id="hq" placeholder="Search help" aria-label="Search help" style="width:220px"><button class="btn" type="button" id="hprint">Print / Save as PDF</button></div></div>
+  <nav class="card helptoc noprint" aria-label="Help contents">${groups.map((g) => `<div><h3>${esc(g.title)}</h3><ul>${all.filter((h) => h.level === g.level).map((h) => `<li><a href="#/help?s=${encodeURIComponent(h.id)}" data-hto="${esc(h.id)}">${h.title}</a></li>`).join('')}</ul></div>`).join('')}</nav>
+  <div class="printonly"><b>Fuse Asset Maintenance – User manual</b> · printed ${esc(fmtShort(shopToday()))}</div>
+  ${groups.map((g) => `<div class="helpgrp" data-grp="${g.level}"><h2 class="grph">${esc(g.title)}<span class="small muted" style="font-family:Inter;font-weight:400;margin-left:10px">${esc(g.note)}</span></h2>
+    ${all.filter((h) => h.level === g.level).map(secHtml).join('')}</div>`).join('')}
+  <p class="small muted" id="hnone" hidden>Nothing matches. Try another word.</p>
+  <p class="small muted">Something missing or wrong in this manual? Tell an admin.</p></div>`;
+  app.innerHTML = profile.role === 'tablet' ? floorShell('', body) : officeShell('/help', body, await exceptionBadge());
+  const jump = (id, smooth) => { const el = document.getElementById('help-' + id); if (!el) return; el.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' }); el.classList.add('hl'); setTimeout(() => el.classList.remove('hl'), 1600); };
+  // Contents links scroll within the page instead of re-rendering it.
+  $$('[data-hto]').forEach((a) => a.addEventListener('click', (e) => { e.preventDefault(); history.replaceState(null, '', '#/help?s=' + encodeURIComponent(a.dataset.hto)); jump(a.dataset.hto, true); }));
+  if (want) requestAnimationFrame(() => jump(want, false));
+  $('#hq').addEventListener('input', (e) => {
+    const t = e.target.value.trim().toLowerCase();
+    let shown = 0;
+    $$('.helpsec').forEach((s) => { const hit = !t || s.textContent.toLowerCase().includes(t); s.hidden = !hit; if (hit) shown++; });
+    $$('.helpgrp').forEach((g) => { g.hidden = !$$('.helpsec', g).some((s) => !s.hidden); });
+    $('#hnone').hidden = shown > 0;
+  });
+  $('#hprint').addEventListener('click', () => {
+    $('#hq').value = ''; $$('.helpsec,.helpgrp').forEach((s) => { s.hidden = false; }); $('#hnone').hidden = true;
+    document.body.classList.add('printing-help');
+    const done = () => { document.body.classList.remove('printing-help'); window.removeEventListener('afterprint', done); };
+    window.addEventListener('afterprint', done);
+    window.print();
+  });
+});
+
 route('/floor', async () => {
   const next = sessionStorage.getItem(PKEY);
   sessionStorage.removeItem(PKEY);

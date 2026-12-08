@@ -42,6 +42,7 @@ Maintenance logging for the machines at Fuse Fabrication. It's a static website 
 |---|---|
 | `index.html` | Page layout and styles |
 | `app.js` | The app |
+| `help.js` | Help page / user manual text (one how-to per section, by role). Edit here to update the manual |
 | `config.js` | Supabase URL and publishable key, time zone, tablet timeout |
 | `supabase/schema.sql` | Database tables, rules and views |
 | `supabase/seed.sql` | Starting data: 9 departments, 50 machines, the Mazak daily checklist |
