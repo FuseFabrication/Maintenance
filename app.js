@@ -274,6 +274,7 @@ async function idleSignOut() {
   if (signingOut) return;
   signingOut = true;
   closeIdleWarning();
+  closeHelpDrawer();
   $$('dialog[open]').forEach((d) => d.close());
   try { await sb.auth.signOut(); } catch (e) { /* signed out locally anyway */ }
   session = null; profile = null; person = null;
@@ -421,7 +422,7 @@ function floorShell(back, body) {
       ${w ? `<span class="who">Signed in as <b>${esc(w.name)}</b></span>` : ''}
       ${currentPath() !== '/map' ? '<a href="#/map">Shop map</a>' : '<a href="#/floor/pick">Machine list</a>'}
       ${isSup() || profile.role !== 'tablet' ? '<a href="#/dash">Office view</a>' : ''}
-      <a href="#/help${currentPath() === '/help' ? '' : '?s=' + encodeURIComponent(floorHelpFor())}" class="helpq" aria-label="Help" title="Help">?</a>
+      ${currentPath() === '/help' ? '' : '<button type="button" class="helpq" data-helpopen="" aria-label="Help for this screen" title="Help">?</button>'}
       <button type="button" class="link" data-signout>Sign out</button>
     </div>
   </header>
@@ -3033,7 +3034,49 @@ route('/map', async () => {
 // Content lives in help.js. Tablet logins see the floor sections, supervisors add theirs, admins see everything.
 const HELP_LEVELS = () => (isAdmin() ? ['floor', 'sup', 'admin'] : isSup() ? ['floor', 'sup'] : ['floor']);
 // "? How this works" link for the top of a screen; goes to that screen's how-to.
-const helpLink = (sec) => `<a class="helplink noprint" href="#/help?s=${encodeURIComponent(sec)}"><span class="helpq sm" aria-hidden="true">?</span>How this works</a>`;
+const helpLink = (sec) => `<button type="button" class="helplink noprint" data-helpopen="${esc(sec)}"><span class="helpq sm" aria-hidden="true">?</span>How this works</button>`;
+// Help drawer: slides in over the current screen, so a check (or any form) in progress is left exactly as it is.
+// It sits outside #app, so nothing on the page re-renders or loses answers while it's open.
+const helpVisible = () => { const lv = HELP_LEVELS(); return (window.HELP || []).filter((h) => lv.includes(h.level)); };
+// Screens with unsaved typing: the drawer's "full Help page" link opens in a new tab there instead of leaving the screen.
+const onFormScreen = () => /^\/m\/[^/]+\/(check|skip|problem|log)/.test(currentPath()) || /^\/safety\/[0-9a-f-]{36}$/.test(currentPath()) || /^\/admin\/(checklist|asset)\//.test(currentPath()) || currentPath() === '/outside/log';
+function helpSecHtml(h) {
+  return `${h.intro ? `<p class="hintro">${h.intro}</p>` : ''}<ol class="hsteps">${h.steps.map((x) => `<li>${x}</li>`).join('')}</ol>
+    ${h.tips && h.tips.length ? `<div class="htips"><b>Good to know</b><ul>${h.tips.map((x) => `<li>${x}</li>`).join('')}</ul></div>` : ''}`;
+}
+let helpDlg = null;
+function closeHelpDrawer() { const d = helpDlg; helpDlg = null; if (d) { if (d.open) d.close(); d.remove(); } }
+function openHelpDrawer(sec) {
+  const list = helpVisible();
+  if (!list.length) return;
+  const cur = list.find((h) => h.id === sec) || list.find((h) => h.id === (profile.role === 'tablet' || isFloorRoute() || currentPath() === '/map' ? floorHelpFor() : 'dashboard')) || list[0];
+  if (!helpDlg) {
+    helpDlg = document.createElement('dialog');
+    helpDlg.className = 'helpdrawer';
+    helpDlg.setAttribute('aria-labelledby', 'hdTitle');
+    helpDlg.addEventListener('click', (e) => {
+      if (e.target === helpDlg) { closeHelpDrawer(); return; } // tap on the dimmed area
+      if (e.target.closest('[data-hclose]')) { closeHelpDrawer(); return; }
+      const a = e.target.closest('a[href^="#/help?s="]');
+      if (a && !a.hasAttribute('data-hfull')) { e.preventDefault(); openHelpDrawer(decodeURIComponent(a.getAttribute('href').split('s=')[1])); return; }
+      if (e.target.closest('[data-hfull]') && !onFormScreen()) closeHelpDrawer();
+    });
+    helpDlg.addEventListener('cancel', (e) => { e.preventDefault(); closeHelpDrawer(); });
+    document.body.appendChild(helpDlg);
+    helpDlg.showModal();
+  }
+  if (!helpDlg.open) helpDlg.showModal();
+  const groups = (window.HELP_GROUPS || []).filter((g) => list.some((h) => h.level === g.level));
+  const form = onFormScreen();
+  helpDlg.innerHTML = `<div class="hdhead"><div class="stack" style="gap:2px"><span class="tiny muted">Help</span><h2 id="hdTitle">${cur.title}</h2></div><button type="button" class="hdx" data-hclose aria-label="Close help">×</button></div>
+    <div class="hdbody">${helpSecHtml(cur)}</div>
+    <div class="hdfoot"><label class="small" style="font-weight:600">Other how-tos<select id="hdpick">${groups.map((g) => `<optgroup label="${esc(g.title)}">${list.filter((h) => h.level === g.level).map((h) => `<option value="${esc(h.id)}" ${h === cur ? 'selected' : ''}>${esc(h.title.replace(/<[^>]+>/g, ''))}</option>`).join('')}</optgroup>`).join('')}</select></label>
+      <div class="row" style="justify-content:space-between;gap:10px"><a class="small" data-hfull href="#/help?s=${encodeURIComponent(cur.id)}"${form ? ' target="_blank" rel="noopener"' : ''}>Full Help page (search, print)${form ? ' – opens in a new tab' : ''}</a><button type="button" class="btn primary" data-hclose>Close</button></div></div>`;
+  $('#hdpick', helpDlg).addEventListener('change', (e) => openHelpDrawer(e.target.value));
+  $('.hdbody', helpDlg).scrollTop = 0;
+}
+document.addEventListener('click', (e) => { const b = e.target.closest('[data-helpopen]'); if (!b || !profile) return; e.preventDefault(); openHelpDrawer(b.dataset.helpopen); });
+window.addEventListener('hashchange', closeHelpDrawer);
 // The floor header "?" opens the how-to for the screen you're on.
 function floorHelpFor() {
   const p = currentPath();
