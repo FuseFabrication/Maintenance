@@ -164,6 +164,33 @@ details>summary{cursor:pointer}
 .statusbtns button[aria-pressed="true"].s-limited{background:#B45309;border-color:#B45309;color:#fff}
 .statusbtns button[aria-pressed="true"].s-down{background:var(--bad);border-color:var(--bad);color:#fff}
 .label-print{display:none}
+/* help page */
+.helpq,.fhead a.helpq{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:999px;border:2px solid #FDBA74;color:#FDBA74 !important;font-family:'Space Grotesk',sans-serif;font-weight:700;font-size:18px;text-decoration:none;line-height:1;flex-shrink:0}
+.helpq.sm{width:20px;height:20px;font-size:12px;border-width:1.5px}
+.helplink{display:inline-flex;align-items:center;gap:6px;margin-left:14px;vertical-align:middle;font-family:Inter,system-ui,sans-serif;font-size:13px;font-weight:600;color:var(--accent);text-decoration:none;white-space:nowrap}
+.helplink .helpq{color:var(--accent) !important;border-color:var(--accent)}
+.helpwrap{display:flex;flex-direction:column;gap:18px;max-width:900px}
+.helptoc{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px 24px}
+.helptoc h3{font-size:14px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin:0 0 6px}
+.helptoc ul{margin:0;padding:0;list-style:none}.helptoc li{padding:5px 0}.helptoc a{text-decoration:none;font-weight:600}
+.helpgrp{display:flex;flex-direction:column;gap:14px}
+.grph{padding-top:10px;border-top:2px solid var(--ink)}
+.helpsec{scroll-margin-top:16px;transition:box-shadow .3s}
+.helpsec.hl{box-shadow:0 0 0 3px var(--accent-line)}
+.helpsec .hintro{margin:0 0 10px;color:var(--muted)}
+.hsteps{margin:0;padding-left:24px;display:flex;flex-direction:column;gap:8px;font-size:16px}
+.htips{margin-top:14px;background:var(--accent-soft);border:1px solid var(--accent-line);border-radius:8px;padding:10px 14px}
+.htips ul{margin:6px 0 0;padding-left:20px;display:flex;flex-direction:column;gap:5px}
+.printonly{display:none}
+@media print{
+  body.printing-help *{visibility:visible}
+  body.printing-help .side,body.printing-help .fhead,body.printing-help .noprint,body.printing-help .label-print{display:none !important}
+  body.printing-help .main,body.printing-help .fmain{padding:0}
+  body.printing-help .printonly{display:block}
+  body.printing-help .helpsec{break-inside:avoid;border:0;padding:6px 0}
+  body.printing-help .grph{break-after:avoid}
+  body.printing-help .helpgrp+.helpgrp{break-before:page}
+}
 @media print{body *{visibility:hidden}.label-print,.label-print *{visibility:visible}.label-print{display:block;position:fixed;inset:0;padding:24px}}
 </style>
 </head>
@@ -174,6 +201,7 @@ details>summary{cursor:pointer}
 <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
 <script src="config.js"></script>
+<script src="help.js"></script>
 <script src="app.js"></script>
 <div id="provenance" hidden aria-hidden="true" data-author="Mike Lamarca" data-created="25Nov2026" data-contact="mike@acramal.com">Mike Lamarca 25Nov2026 mike@acramal.com</div>
 </body>
