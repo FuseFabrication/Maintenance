@@ -163,7 +163,6 @@ details>summary{cursor:pointer}
 .statusbtns button[aria-pressed="true"].s-running{background:var(--ok);border-color:var(--ok);color:#fff}
 .statusbtns button[aria-pressed="true"].s-limited{background:#B45309;border-color:#B45309;color:#fff}
 .statusbtns button[aria-pressed="true"].s-down{background:var(--bad);border-color:var(--bad);color:#fff}
-.label-print{display:none}
 /* help page */
 .helpq,.fhead a.helpq{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:999px;border:2px solid #FDBA74;color:#FDBA74 !important;font-family:'Space Grotesk',sans-serif;font-weight:700;font-size:18px;text-decoration:none;line-height:1;flex-shrink:0}
 .helpq.sm{width:20px;height:20px;font-size:12px;border-width:1.5px}
@@ -204,12 +203,10 @@ button.helpq{background:none;cursor:pointer;padding:0}
   body.printing-help .grph{break-after:avoid}
   body.printing-help .helpgrp+.helpgrp{break-before:page}
 }
-@media print{body *{visibility:hidden}.label-print,.label-print *{visibility:visible}.label-print{display:block;position:fixed;inset:0;padding:24px}}
 </style>
 </head>
 <body>
 <div id="app"><div class="loading">Loading…</div></div>
-<div id="print-area" class="label-print"></div>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
