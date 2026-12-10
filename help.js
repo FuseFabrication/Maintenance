@@ -233,6 +233,7 @@ window.HELP = [
     tips: [
       'Tablet logins only see the floor screens and get no email. Supervisors see only their ticked departments; the <b>Maintenance</b> box covers its biweekly-and-longer checks in every department.',
       'Click any column heading on People or Logins to sort; click again to reverse.',
+      'Every Admin tab with a list (Checklists, Machines, People, Holidays, Departments, Logins) has a <b>search box</b> above it. Type a name, tag, FA #, employee # or department and only matching rows show; every word typed has to match. Tap the × to clear it.',
     ],
   },
   {
