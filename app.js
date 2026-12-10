@@ -127,6 +127,38 @@ async function busy(btn, fn) {
   btn.disabled = true; btn.textContent = 'Saving…';
   try { await fn(); } catch (e) { toast(errMsg(e), true); } finally { btn.disabled = false; btn.textContent = label; }
 }
+// Admin tab search: one box above each tab's table. Rows that don't contain every word typed are hidden.
+// A row matches on its data-q text (tags, IDs, departments) plus whatever is in its text boxes, dropdowns
+// and ticked boxes right now, so inline edits are found without a reload. The text is kept per tab while
+// the page is open, so a save that redraws the tab keeps the filter.
+const adminSearch = {};
+const sq = (...parts) => esc(parts.flat().filter((x) => x != null && x !== '').join(' ').toLowerCase());
+const searchBar = (tab, ph) => `<div class="row" style="align-items:center"><label class="sr" for="as-${tab}">Search</label>
+  <input id="as-${tab}" type="search" placeholder="${esc(ph)}" value="${esc(adminSearch[tab] || '')}" autocomplete="off" style="flex:1 1 260px;max-width:420px">
+  <span class="small muted" id="as-${tab}-n" aria-live="polite"></span></div>`;
+function wireSearch(tab, table) {
+  const box = $(`#as-${tab}`); if (!box || !table) return;
+  const rows = [...table.tBodies].flatMap((tb) => [...tb.rows]).filter((r) => r.dataset.q != null);
+  const rowText = (r) => [r.dataset.q,
+    ...$$('input:not([type=checkbox]):not([type=hidden]):not([type=password]), textarea', r).map((i) => i.value),
+    ...$$('select', r).map((s) => (s.selectedOptions[0] || {}).textContent || ''),
+    ...$$('input[type=checkbox]:checked', r).map((c) => c.value === 'on' ? '' : c.value)].join(' ').toLowerCase();
+  let none = null;
+  const run = () => {
+    adminSearch[tab] = box.value;
+    const words = box.value.toLowerCase().split(/\s+/).filter(Boolean);
+    let shown = 0;
+    rows.forEach((r) => { const t = words.length ? rowText(r) : ''; const ok = words.every((w) => t.includes(w)); r.hidden = !ok; if (ok) shown++; });
+    // Grouped tables (Logins): hide a group's heading row when nothing under it matches.
+    [...table.tBodies].forEach((tb) => { const g = $('tr.grp', tb); if (g) g.hidden = ![...tb.rows].some((r) => r !== g && !r.hidden); });
+    if (!none) { none = document.createElement('p'); none.className = 'muted'; none.style.padding = '14px 20px'; none.style.margin = '0'; table.after(none); }
+    none.hidden = !words.length || shown > 0;
+    none.textContent = `Nothing matches “${box.value.trim()}”.`;
+    $(`#as-${tab}-n`).textContent = words.length ? `${shown} of ${rows.length} shown` : '';
+  };
+  box.addEventListener('input', run);
+  if (box.value) run();
+}
 // Click a column heading to sort the table by it; click again to flip the order.
 // A cell can give its sort value in data-sv (for cells holding inputs or chips).
 // Headings marked data-nosort (or left blank) aren't sortable. The choice is kept while the page is open.
@@ -2272,17 +2304,19 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
     const cls = await q(sb.from('checklists').select('*, checklist_items(count)').order('asset_id'));
     const withList = new Set(cls.map((c) => c.asset_id));
     content = `<div class="row" style="justify-content:space-between"><p class="muted" style="margin:0">${cls.length} checklists. ${activeAssets().filter((a) => !withList.has(a.id)).length} machines have none yet.</p><a class="btn primary" href="#/admin/checklist/new">+ New checklist</a></div>
-    <section class="card flush"><div class="tablewrap sticky"><table><thead><tr><th>Machine</th><th>Frequency</th><th>Checklist</th><th>Revision</th><th>Approved</th><th></th></tr></thead><tbody>
-    ${cls.map((c) => `<tr><td class="tag">${esc(c.asset_id)}<div class="tiny muted" style="font-family:Inter;font-weight:400">${esc(core.assetById[c.asset_id] ? core.assetById[c.asset_id].name : '')}</div></td><td>${FREQ[c.frequency]}</td>
+    ${searchBar('checklists', 'Search machine tag or name, checklist, doc ID or department')}
+    <section class="card flush"><div class="tablewrap sticky"><table id="ctab"><thead><tr><th>Machine</th><th>Frequency</th><th>Checklist</th><th>Revision</th><th>Approved</th><th></th></tr></thead><tbody>
+    ${cls.map((c) => { const ca = core.assetById[c.asset_id] || {}; return `<tr data-q="${sq(c.asset_id, ca.name, ca.cpa_id, ca.department, ca.shared, c.title, c.doc_id, FREQ[c.frequency], c.active ? '' : 'inactive')}"><td class="tag">${esc(c.asset_id)}<div class="tiny muted" style="font-family:Inter;font-weight:400">${esc(core.assetById[c.asset_id] ? core.assetById[c.asset_id].name : '')}</div></td><td>${FREQ[c.frequency]}</td>
       <td>${esc(c.title)}<div class="tiny muted">${esc(c.doc_id)} · ${c.checklist_items[0] ? c.checklist_items[0].count : 0} items${c.active ? '' : ' · inactive'}</div></td><td>Rev ${c.revision}<div class="tiny muted">${fmtShort(c.effective_date)}</div></td>
-      <td>${c.approved_by ? esc(c.approved_by) : '<span class="t-bad" style="font-weight:600">Not approved</span>'}</td><td><a class="btn sm" href="#/admin/checklist/${c.id}">Edit</a></td></tr>`).join('') || '<tr><td colspan="6" class="muted">None yet.</td></tr>'}
+      <td>${c.approved_by ? esc(c.approved_by) : '<span class="t-bad" style="font-weight:600">Not approved</span>'}</td><td><a class="btn sm" href="#/admin/checklist/${c.id}">Edit</a></td></tr>`; }).join('') || '<tr><td colspan="6" class="muted">None yet.</td></tr>'}
     </tbody></table></div></section>`;
   } else if (tab === 'machines') {
     const inDept = (a, d) => d === a.department || a.shared.includes(d);
     content = `<div class="row" style="justify-content:space-between"><p class="muted" style="margin:0">${core.assets.length} machines (${core.assets.filter((a) => a.needs_review).length} flagged needs review).</p><a class="btn primary" href="#/admin/asset/new">+ Add machine</a></div>
     <section class="card"><p class="small muted" style="margin:0">Check every department each machine belongs to; it shows up in each one that's checked. Changes save as soon as you click.</p></section>
+    ${searchBar('machines', 'Search tag, name, FA #, make, model, serial or department')}
     <section class="card flush fit"><div class="tablewrap sticky"><table id="mtab" class="compact"><thead><tr><th>Tag</th><th>Name</th>${core.depts.map((d) => `<th class="dcol">${esc(d)}</th>`).join('')}<th>Status</th><th data-nosort></th></tr></thead><tbody>
-    ${core.assets.map((a) => `<tr><td class="tag">${esc(a.id)}</td><td class="nm">${esc(a.name)}${a.needs_review ? ' ' + chip('Needs review', 'c-acc') : ''}</td>
+    ${core.assets.map((a) => `<tr data-q="${sq(a.id, a.name, a.cpa_id, a.manufacturer, a.model, a.serial, a.asset_type, STATUS[a.status])}"><td class="tag">${esc(a.id)}</td><td class="nm">${esc(a.name)}${a.needs_review ? ' ' + chip('Needs review', 'c-acc') : ''}</td>
       ${core.depts.map((d) => `<td data-sv="${inDept(a, d) ? 1 : 0}" class="dcol"><input type="checkbox" data-mdep="${esc(a.id)}" value="${esc(d)}" ${inDept(a, d) ? 'checked' : ''} aria-label="${esc(a.id)} in ${esc(d)}" title="${esc(d)}" style="width:20px;height:20px"></td>`).join('')}<td>${statusChip(a.status)}</td><td><a class="btn sm" href="#/admin/asset/${encodeURIComponent(a.id)}">Edit</a></td></tr>`).join('')}
     </tbody></table></div></section>`;
   } else if (tab === 'people') {
@@ -2314,8 +2348,9 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
       <p class="small muted" style="margin:0">To edit someone, change their employee #, name, department or job title right in the table below; it saves when you click away. They sign in with their employee number and this password. <b>tablet</b> logins only see the floor screens; <b>supervisor</b> and <b>admin</b> also get the office screens (set a supervisor's departments on the Logins tab).</p>`
         : `<div class="row"><button class="btn primary" type="submit">Add</button></div><p class="err" style="margin:0">Logins can't be created from here right now: ${esc(loginErr)}</p>`}
       </form></section>
+    ${searchBar('people', 'Search employee #, name, department or job title')}
     <section class="card flush"><div class="tablewrap sticky"><table id="ptab"><thead><tr><th>Employee #</th><th>Name</th><th>Department</th><th>Job title</th><th>Status</th><th>Login</th><th data-nosort></th></tr></thead><tbody>
-    ${people.map((p) => `<tr><td data-sv="${esc(p.employee_number || '')}"><input data-pnum="${p.id}" value="${esc(p.employee_number || '')}" aria-label="Employee number for ${esc(p.name)}" style="max-width:110px"></td><td data-sv="${esc(p.name)}"><input data-pnm="${p.id}" value="${esc(p.name)}" required aria-label="Name for ${esc(p.name)}" style="font-weight:600;min-width:180px"></td>
+    ${people.map((p) => `<tr data-q="${sq(p.employee_number, p.name, p.department, p.role_label, p.active ? '' : 'inactive', logins && p.employee_number && logins[String(p.employee_number).trim().toLowerCase()] ? logins[String(p.employee_number).trim().toLowerCase()].role : '')}"${p.active ? '' : ' style="opacity:.55"'}><td data-sv="${esc(p.employee_number || '')}"><input data-pnum="${p.id}" value="${esc(p.employee_number || '')}" aria-label="Employee number for ${esc(p.name)}" style="max-width:110px"></td><td data-sv="${esc(p.name)}"><input data-pnm="${p.id}" value="${esc(p.name)}" required aria-label="Name for ${esc(p.name)}" style="font-weight:600;min-width:180px"></td>
       <td data-sv="${esc(p.department || '')}"><select data-pdept="${p.id}" aria-label="Department for ${esc(p.name)}"><option value="">—</option>${core.depts.map((d) => `<option ${d === p.department ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select></td>
       <td data-sv="${esc(p.role_label || '')}"><input data-prl="${p.id}" value="${esc(p.role_label || '')}" aria-label="Job title for ${esc(p.name)}" style="max-width:140px"></td>
       <td>${!p.confirmed ? chip('Added on a tablet – confirm', 'c-acc') : p.active ? chip('Active', 'c-ok') : chip('Inactive', 'c-grey')}</td>
@@ -2327,8 +2362,9 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
     content = `<section class="card"><h2>Shop holidays</h2><p class="small muted">Daily checks aren't due on weekends or these days, so they won't show up as missed, and the exception email isn't sent.</p>
       <p class="small" style="margin:0 0 12px"><b>Every year, automatically:</b> New Year's Day, Good Friday, Memorial Day, Independence Day, Labor Day, Thanksgiving and the day after, and Christmas Day. One that falls on a Saturday is taken the Friday before; on a Sunday, the Monday after. The site fills in this year and the next two. Add any extra days off (like Christmas Eve) below.</p>
       <form id="hf" class="row" style="align-items:flex-end"><label>Date<input type="date" name="day" required></label><label style="flex:1 1 220px">Name<input name="name" required placeholder="e.g. Thanksgiving"></label><button class="btn primary" type="submit">Add</button></form></section>
-    <section class="card flush"><div class="tablewrap sticky"><table><thead><tr><th>Date</th><th>Holiday</th><th>Added by</th><th></th></tr></thead><tbody>
-    ${hol.map((h) => `<tr><td>${fmtDate(h.day)} <span class="tiny muted">${new Date(h.day + 'T12:00').toLocaleDateString('en-US', { weekday: 'short' })}</span></td><td>${esc(h.name)}</td><td>${h.source === 'rule' ? chip('Every year', 'c-info') : chip('Added by hand', 'c-grey')}</td><td>${h.source === 'rule' ? '' : `<button class="btn sm danger" data-hdel="${h.day}">Remove</button>`}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">None yet.</td></tr>'}</tbody></table></div></section>`;
+    ${searchBar('holidays', 'Search holiday name or date')}
+    <section class="card flush"><div class="tablewrap sticky"><table id="htab"><thead><tr><th>Date</th><th>Holiday</th><th>Added by</th><th></th></tr></thead><tbody>
+    ${hol.map((h) => `<tr data-q="${sq(h.name, h.day, fmtDate(h.day), new Date(h.day + 'T12:00').toLocaleDateString('en-US', { weekday: 'long', month: 'long' }))}"><td>${fmtDate(h.day)} <span class="tiny muted">${new Date(h.day + 'T12:00').toLocaleDateString('en-US', { weekday: 'short' })}</span></td><td>${esc(h.name)}</td><td>${h.source === 'rule' ? chip('Every year', 'c-info') : chip('Added by hand', 'c-grey')}</td><td>${h.source === 'rule' ? '' : `<button class="btn sm danger" data-hdel="${h.day}">Remove</button>`}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">None yet.</td></tr>'}</tbody></table></div></section>`;
   } else if (tab === 'departments') {
     const [drows, dppl, dprofs] = await Promise.all([
       q(sb.from('departments').select('*').order('sort').order('name')),
@@ -2343,8 +2379,9 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
     });
     content = `<section class="card"><h2>Add a department</h2><p class="small muted">Departments show up in the machine, people and supervisor-login dropdowns. Lower order numbers list first. Renaming carries over to every machine, person and supervisor login that uses it.</p>
       <form id="df" class="row" style="align-items:flex-end"><label style="flex:1 1 220px">Name<input name="name" required maxlength="60" placeholder="e.g. Shipping"></label><label style="width:110px">Order<input type="number" name="sort" step="1" value="${(drows.reduce((m, d) => Math.max(m, d.sort || 0), 0)) + 10}"></label><button class="btn primary" type="submit">Add</button></form></section>
+    ${searchBar('departments', 'Search department')}
     <section class="card flush"><div class="tablewrap sticky"><table id="dtab"><thead><tr><th>Name</th><th>Order</th><th>Machines (owner)</th><th>Also used by</th><th>People</th><th>Supervisors</th><th data-nosort></th></tr></thead><tbody>
-    ${drows.map((d) => { const c = cnt(d.name); return `<tr><td data-sv="${esc(d.name)}"><input data-dname="${esc(d.name)}" value="${esc(d.name)}" maxlength="60" aria-label="Department name" style="min-width:180px"></td>
+    ${drows.map((d) => { const c = cnt(d.name); return `<tr data-q="${sq(d.name)}"><td data-sv="${esc(d.name)}"><input data-dname="${esc(d.name)}" value="${esc(d.name)}" maxlength="60" aria-label="Department name" style="min-width:180px"></td>
       <td data-sv="${d.sort}"><input type="number" step="1" data-dsort="${esc(d.name)}" value="${d.sort}" aria-label="Order" style="width:80px"></td>
       <td data-sv="${c.own}">${c.own}</td><td data-sv="${c.shared}">${c.shared}</td><td data-sv="${c.people}">${c.people}</td><td data-sv="${c.sups}">${c.sups}</td>
       <td class="row" style="gap:6px;flex-wrap:nowrap"><button class="btn sm" data-dsave="${esc(d.name)}">Save</button><button class="btn sm danger" data-ddel="${esc(d.name)}" data-inuse="${c.own + c.people}" data-shared="${c.shared}" data-sups="${c.sups}">Delete</button></td></tr>`; }).join('') || '<tr><td colspan="7" class="muted">None yet.</td></tr>'}
@@ -2361,7 +2398,7 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
     const row = (p) => {
       const office = p.role === 'supervisor' || p.role === 'admin';
       const all = !!p.all_departments;
-      return `<tr><td class="small" data-sv="${esc(p.login_id || '')}"><b>${esc(p.login_id || '—')}</b></td>
+      return `<tr data-q="${sq(p.login_id, nm(p), p.all_departments && office ? 'everything' : '')}"><td class="small" data-sv="${esc(p.login_id || '')}"><b>${esc(p.login_id || '—')}</b></td>
       <td data-sv="${esc(nm(p))}">${esc(nm(p))}${p.user_id === session.user.id ? ' <span class="small muted">(you)</span>' : ''}<input type="hidden" data-pname="${p.user_id}" value="${esc(p.display_name)}"></td>
       <td><select data-prole="${p.user_id}" aria-label="Role">${['tablet', 'supervisor', 'admin'].map((r) => `<option ${r === p.role ? 'selected' : ''}>${r}</option>`).join('')}</select></td>
       <td>${office ? `${box('data-pall', p.user_id, null, all, 'Everything')}<div class="row" data-pdeps="${p.user_id}" style="gap:4px 12px;flex-wrap:wrap;max-width:480px;margin-top:2px;${all ? 'opacity:.4' : ''}">${depts.map((d) => box('data-pdep', p.user_id, d, !all && (p.departments || []).includes(d), d, d === 'Maintenance' ? ' <span class="muted" style="font-size:11px">(+ its biweekly-and-longer checks in every dept)</span>' : '')).join('')}</div>` : '<span class="muted small">— tablet screens only</span>'}</td>
@@ -2370,6 +2407,7 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
     };
     const groups = [['admin', 'Admins'], ['supervisor', 'Supervisors'], ['tablet', 'Tablet']];
     content = `<section class="card"><p class="small muted" style="margin-top:0">Add people and their logins on the <a href="#/admin/people">People</a> tab (Create login / Reset password). Change a login's role, departments and email here. Everything = every department. Maintenance includes its biweekly-and-longer checks in every department. Whatever is ticked is what the person sees and what their exception email covers. Nothing ticked = nothing, and no email. Admins still see everything on the site. Tablet logins only use the tablet screens and get no email. To stop someone signing in, deactivate them on People.</p></section>
+    ${searchBar('logins', 'Search login, name, role, department or email')}
     <section class="card flush"><div class="tablewrap sticky"><table id="ltab"><thead><tr><th>Login</th><th>Name</th><th data-nosort>Role</th><th data-nosort>Departments</th><th>Email address</th><th data-nosort></th></tr></thead>
     ${groups.map(([r, label]) => { const list = profs.filter((p) => p.role === r).sort((a, b) => nm(a).localeCompare(nm(b))); return list.length ? `<tbody><tr class="grp"><td colspan="6" class="small muted" style="background:var(--grey-bg);font-weight:700">${label} (${list.length})</td></tr>${list.map(row).join('')}</tbody>` : ''; }).join('')}
     </table></div></section>`;
@@ -2409,6 +2447,8 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
   }
   app.innerHTML = officeShell('/admin', `<div class="head"><h1>Admin${helpLink({ checklists: 'checklists', machines: 'admin-machines', people: 'people', logins: 'people' }[tab] || 'settings')}</h1></div>
     <div class="row" role="tablist">${tabs.map(([k, t]) => `<a role="tab" aria-selected="${k === tab}" class="pill" aria-pressed="${k === tab}" href="#/admin/${k}" style="display:inline-flex;align-items:center">${t}</a>`).join('')}</div>${content}`, await exceptionBadge());
+  const searchTable = { checklists: '#ctab', machines: '#mtab', people: '#ptab', holidays: '#htab', departments: '#dtab', logins: '#ltab' }[tab];
+  if (searchTable) wireSearch(tab, $(searchTable));
 
   if (tab === 'people') {
     $('#pf').addEventListener('submit', (e) => {
