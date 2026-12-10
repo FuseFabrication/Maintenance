@@ -1068,15 +1068,47 @@ route('/machine/([^/?]+)', async (id) => {
   }));
 });
 
-function printLabel(a) {
-  const area = document.getElementById('print-area');
-  area.innerHTML = `<div style="width:3.5in;border:2px solid #000;border-radius:10px;padding:14px;font-family:Inter,sans-serif;display:flex;gap:14px;align-items:center">
-    <div style="width:1.3in">${qrSvg(machineLink(a.id), 4)}</div>
-    <div><div style="font-family:'Space Grotesk',sans-serif;font-size:26px;font-weight:700">${esc(a.id)}</div>
-    <div style="font-size:13px;font-weight:600">${esc(a.name)}</div>
-    <div style="font-size:11px;margin-top:6px">Scan or type the tag on the shop tablet to log maintenance.</div></div></div>`;
-  window.print();
+// Machine QR label for Brady B33-19-423 (3 in wide x 2 in tall) on the i3300.
+// Printed from a label-only page in a hidden frame with the page size locked to 3x2 and
+// no margins, so the browser sends exactly one label per page (nothing else from the site).
+const LABEL_CSS = `@page{size:3in 2in;margin:0}html,body{margin:0;padding:0;background:#fff}
+*{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.lbl{width:3in;height:2in;position:relative;overflow:hidden;font-family:Inter,sans-serif;color:#000;break-after:page;page-break-after:always}
+.lbl:last-child{break-after:auto;page-break-after:auto}
+.lbl .frame{position:absolute;inset:.07in;border:1.5px solid #000;border-radius:.1in;display:flex;align-items:center;gap:.14in;padding:.1in .1in .1in .14in}
+.lbl .qr{width:1.42in;height:1.42in;flex:none}.lbl .qr svg{width:100%;height:100%;display:block}
+.lbl .txt{flex:1;min-width:0;height:100%;display:flex;flex-direction:column;justify-content:center;gap:.04in}
+.lbl .tag{font:700 18pt/1 'Space Grotesk',sans-serif;white-space:nowrap}
+.lbl .name{font:700 9pt/1.15 Inter,sans-serif;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+.lbl .dept{font:600 7.5pt/1.2 Inter,sans-serif}
+.lbl .hint{font:400 6.5pt/1.25 Inter,sans-serif;margin-top:.03in}`;
+function labelHtml(a) {
+  const qr = window.qrcode ? (() => { const c = window.qrcode(0, 'M'); c.addData(machineLink(a.id)); c.make(); return c.createSvgTag({ cellSize: 4, margin: 0, scalable: true }); })() : '';
+  return `<div class="lbl"><div class="frame"><div class="qr">${qr}</div><div class="txt">
+    <div class="tag">${esc(a.id)}</div><div class="name">${esc(a.name)}</div>
+    <div class="dept">${esc(a.department || '')}</div>
+    <div class="hint">Scan, or type the tag on the shop tablet, to log maintenance.</div></div></div></div>`;
 }
+function printLabels(list) {
+  const f = document.createElement('iframe');
+  f.setAttribute('aria-hidden', 'true');
+  f.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0';
+  document.body.appendChild(f);
+  const d = f.contentDocument;
+  d.open();
+  d.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Machine labels</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=Space+Grotesk:wght@700&display=swap" rel="stylesheet">
+    <style>${LABEL_CSS}</style></head><body>${list.map(labelHtml).join('')}</body></html>`);
+  d.close();
+  const go = () => {
+    // Shrink each tag (18pt down to 9pt) until it fits on one line.
+    d.querySelectorAll('.tag').forEach((t) => { let pt = 18; while (t.scrollWidth > t.clientWidth && pt > 9) { pt -= 0.5; t.style.fontSize = pt + 'pt'; } });
+    f.contentWindow.focus(); f.contentWindow.print();
+    setTimeout(() => f.remove(), 60000);
+  };
+  (d.fonts ? d.fonts.ready : Promise.resolve()).then(() => setTimeout(go, 250), () => setTimeout(go, 250));
+}
+function printLabel(a) { printLabels([a]); }
 
 // ---------------------------------------------------------------- exceptions
 route('/exceptions', async () => {

@@ -155,7 +155,7 @@ window.HELP = [
       '<b>Departments</b> shows each department\'s daily checks today and exceptions to review; <b>View machines →</b> opens its list.',
     ],
     tips: [
-      '<b>Copy link</b> and <b>Print label</b> under <b>Shop-floor link</b> give the machine\'s QR code. The QR is optional: typing the tag works too.',
+      '<b>Copy link</b> and <b>Print label</b> under <b>Shop-floor link</b> give the machine\'s QR code. Print label prints one 3 × 2 in label (Brady B33-19-423) on the i3300: in the print box pick the Brady, Margins None, Scale 100. The QR is optional: typing the tag works too.',
       'Vehicles have a <b>Mileage and service</b> table with <b>Download CSV</b>.',
     ],
   },
