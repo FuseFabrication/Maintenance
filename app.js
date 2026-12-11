@@ -2468,11 +2468,12 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
     ${groups.map(([r, label]) => { const list = profs.filter((p) => p.role === r).sort((a, b) => nm(a).localeCompare(nm(b))); return list.length ? `<tbody><tr class="grp"><td colspan="6" class="small muted" style="background:var(--grey-bg);font-weight:700">${label} (${list.length})</td></tr>${list.map(row).join('')}</tbody>` : ''; }).join('')}
     </table></div></section>`;
   } else if (tab === 'email') {
-    const [es, profs, ppl, logRows] = await Promise.all([
+    const [es, profs, ppl, logRows, monthRuns] = await Promise.all([
       q(sb.from('email_settings').select('*').eq('id', 1).single()),
       q(sb.from('profiles').select('user_id,login_id,display_name,role,departments,maintenance_all,all_departments,email,notify_digest').in('role', ['supervisor', 'admin'])),
       q(sb.from('people').select('name,employee_number')),
-      q(sb.from('email_log').select('created_at,kind,to_address,intended_for,subject,status,error,test').in('kind', ['digest', 'preview', 'test', 'maintenance']).order('created_at', { ascending: false }).limit(25)),
+      q(sb.from('email_log').select('created_at,kind,to_address,intended_for,subject,status,error,test').in('kind', ['digest', 'preview', 'test', 'maintenance', 'monthly']).order('created_at', { ascending: false }).limit(25)),
+      q(sb.from('email_log').select('created_at,status,error,test,ref').eq('kind', 'monthly_run').order('created_at', { ascending: false }).limit(5)),
     ]);
     const byNum = {}; ppl.forEach((x) => { if (x.employee_number) byNum[x.employee_number.toLowerCase()] = x.name; });
     const nm = (p) => byNum[String(p.login_id || '').toLowerCase()] || p.display_name || p.login_id || '—';
@@ -2483,7 +2484,22 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
     const sendTime = `${hh > 12 ? hh - 12 : hh}:${mm} ${hh >= 12 ? 'pm' : 'am'}`;
     const ready = profs.filter((p) => (p.all_departments || (p.departments || []).length) && String(p.email || '').includes('@')).length;
     const ST = { sent: ['Sent', 'c-ok'], failed: ['Failed', 'c-bad'], nothing_to_send: ['Nothing to send', 'c-grey'], no_provider: ['No email key', 'c-bad'], no_recipients: ['No one to send to', 'c-grey'] };
-    const KD = { digest: 'Exception report', preview: 'Preview', test: 'Test email', maintenance: 'Sent to Maintenance' };
+    const KD = { digest: 'Exception report', preview: 'Preview', test: 'Test email', maintenance: 'Sent to Maintenance', monthly: 'Monthly report' };
+    const lastReal = monthRuns.find((r) => !r.test && r.status === 'done');
+    const building = monthRuns.find((r) => r.status === 'building' && Date.now() - Date.parse(r.created_at) < 30 * 60e3);
+    const lastFail = monthRuns[0] && monthRuns[0].status === 'failed' ? monthRuns[0] : null;
+    const monthlyCard = `<section class="card"><h2>Monthly detail report (PDF)</h2>
+      <p class="small muted" style="margin-top:0">Sent on the <b>1st of each month at 6:00 am</b>, covering the whole previous month: a summary by department, every missed and skipped check with its review, and every check done with every question and answer. About 150–300 pages, no photos. Test mode above applies to this report too.</p>
+      <div class="row" style="gap:10px 28px;align-items:flex-end">
+        <label style="display:flex;flex-direction:row;gap:8px;align-items:center;font-weight:700;align-self:center"><input type="checkbox" style="height:auto;padding:0;margin:0" id="mr-on" data-live="${es.monthly_enabled ? 1 : 0}" ${es.monthly_enabled ? 'checked' : ''}> Send the monthly report</label>
+        <label style="flex:1 1 240px">Send to<input type="email" id="mr-to1" value="${esc(es.monthly_to1 || '')}" placeholder="name@fusefab.com"></label>
+        <label style="flex:1 1 240px">Also send to <span class="small muted">(optional)</span><input type="email" id="mr-to2" value="${esc(es.monthly_to2 || '')}" placeholder="name@fusefab.com"></label>
+      </div>
+      <p class="small" style="margin:10px 0 0">${es.monthly_enabled ? '<span class="chip c-ok">On</span>' : '<span class="chip c-grey">Off</span> Nothing is sent automatically.'}
+        ${lastReal ? ` Last sent ${esc(fmtTime(lastReal.created_at))} (${esc(lastReal.error || '')}).` : ' Not sent yet.'}
+        ${building ? ' <span class="chip c-warn">Building a report now</span>' : ''}${lastFail ? ` <span class="t-bad">Last try didn't finish: ${esc(lastFail.error || '')}</span>` : ''}</p>
+      <div class="row" style="margin-top:12px"><button class="btn primary" id="mr-save">Save</button><button class="btn" id="mr-test">Send last month's report to me</button></div>
+      <p class="small muted" style="margin:8px 0 0">The test copy goes only to you${me.email ? ` (${esc(me.email)})` : ''}, marked [TEST COPY], and takes about a minute to arrive. Before the first full month is over, it sends the current month so far.</p></section>`;
     content = `<section class="card"><h2>Exception report email</h2>
       <p class="small muted" style="margin-top:0">Sent at <b>${sendTime}</b> on workdays (not on shop holidays) to every supervisor and admin login with something ticked on the <a href="#/admin/logins">Logins</a> tab, covering exactly what's ticked. Email addresses are set on the Logins tab too. No email goes out to anyone with nothing to show.</p>
       <div class="row" style="gap:10px 28px;align-items:flex-start">
@@ -2498,6 +2514,7 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
         <button class="btn" id="es-testmail">Send a test email</button>
         <label class="row" style="flex-direction:row;gap:6px;align-items:center;margin:0"><select id="es-pv" aria-label="Whose report to preview">${profs.map((p) => `<option value="${p.user_id}" ${p.user_id === session.user.id ? 'selected' : ''}>${esc(nm(p))}</option>`).join('')}</select><button class="btn" id="es-preview">Preview their report</button></label></div>
       <p class="small muted" style="margin:8px 0 0">Test emails and previews go to the test address, or to your own email (set on the Logins tab) if there isn't one${me.email ? ` (${esc(me.email)})` : ''}. A preview shows that person's report as of right now and goes only to you.</p></section>
+    ${monthlyCard}
     <section class="card flush"><div style="padding:16px 22px 4px"><h2 style="margin:0">Recent emails</h2></div><div class="tablewrap sticky"><table><thead><tr><th>When</th><th>What</th><th>To</th><th>Subject</th><th>Result</th></tr></thead><tbody>
     ${logRows.filter((l) => l.to_address || l.status !== 'nothing_to_send' || l.kind === 'digest').map((l) => `<tr><td class="small">${esc(fmtTime(l.created_at))}</td><td class="small">${esc(KD[l.kind] || l.kind)}</td><td class="small">${esc(l.to_address || '—')}${l.intended_for && l.intended_for !== l.to_address ? `<div class="tiny muted">for ${esc(l.intended_for)}</div>` : ''}</td><td class="small">${esc(l.subject || '')}</td><td class="small">${chip(...(ST[l.status] || [l.status, 'c-grey']))}${l.error ? `<div class="tiny t-bad">${esc(l.error)}</div>` : ''}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">Nothing sent yet.</td></tr>'}</tbody></table></div></section>`;
   }
@@ -2659,6 +2676,21 @@ route('/admin(?:/(people|checklists|machines|holidays|logins|departments|email))
     }));
     $('#es-testmail').addEventListener('click', (e) => busy(e.target, async () => result(await notify({ action: 'test', to: $('#es-addr').value.trim() || undefined }), 'Test email')));
     $('#es-preview').addEventListener('click', (e) => busy(e.target, async () => result(await notify({ action: 'preview', user_id: $('#es-pv').value, to: $('#es-addr').value.trim() || undefined }), 'Preview')));
+    const okAddr = (a) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(a);
+    $('#mr-save').addEventListener('click', (e) => busy(e.target, async () => {
+      const on = $('#mr-on').checked, to1 = $('#mr-to1').value.trim(), to2 = $('#mr-to2').value.trim();
+      if ((to1 && !okAddr(to1)) || (to2 && !okAddr(to2))) { toast('One of the monthly report addresses doesn\'t look right.', true); return; }
+      if (on && !to1 && !to2) { toast('Add at least one address for the monthly report.', true); return; }
+      if (on && $('#mr-on').dataset.live !== '1' && !confirm(`Turn on the monthly report? It will be emailed to ${[to1, to2].filter(Boolean).join(' and ')} on the 1st of each month at 6:00 am.`)) return;
+      await q(sb.from('email_settings').update({ monthly_enabled: on, monthly_to1: to1, monthly_to2: to2 }).eq('id', 1));
+      toast('Saved'); render();
+    }));
+    $('#mr-test').addEventListener('click', (e) => busy(e.target, async () => {
+      const { data, error } = await sb.functions.invoke('monthly-report', { body: { action: 'test', to: me.email || $('#es-addr').value.trim() || undefined } });
+      if (error) { let m = errMsg(error); try { const b = await error.context.json(); if (b && b.error) m = b.error; } catch (_) { /* keep message */ } toast("The report didn't start: " + m, true); return; }
+      if (data && data.error) { toast("The report didn't start: " + data.error, true); return; }
+      toast(`Building the report (${data.checks} checks). The test copy should arrive in about a minute.`);
+    }));
   }
 }, { admin: true });
 
