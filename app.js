@@ -311,6 +311,8 @@ async function idleSignOut() {
   try { await sb.auth.signOut(); } catch (e) { /* signed out locally anyway */ }
   session = null; profile = null; person = null;
   lastActivity = Date.now();
+  // A new version came out while the tablet was in use: load it now that nobody is signed in.
+  if (updateReady) { location.hash = '#/'; location.reload(); return; }
   signingOut = false;
   location.hash = '#/'; render();
   toast('Signed out for inactivity.');
@@ -327,6 +329,60 @@ setInterval(() => {
 }, 1000);
 // A key press on a keyboard-equipped tablet also dismisses the warning (Escape is handled by 'cancel').
 window.addEventListener('keydown', (e) => { if (idleDlg && e.key !== 'Escape') closeIdleWarning(); });
+
+// ------------------------------------------------------------------ new-version check
+// Screens stay open for days without reloading, so they would keep running old code. Every 6 hours (and when a
+// sleeping screen wakes up after 6 hours) ask Netlify whether the site's files changed, by their ETag.
+//   Not signed in: reload once nobody has touched the screen for a minute.
+//   Tablet signed in: reload right after the idle sign-out (never in the middle of a check).
+//   Office screen signed in: show a bar with "Reload now". Reloading keeps them signed in on the same page.
+const VCHECK_MS = 6 * 3600e3;
+const VFILES = ['./', 'config.js', 'help.js', 'app.js'];
+let verStamp = null, verChecked = 0, updateReady = false, verBarHidden = false;
+async function siteStamp() {
+  const parts = await Promise.all(VFILES.map(async (f) => {
+    const r = await fetch(f, { method: 'HEAD', cache: 'no-store' });
+    if (!r.ok) throw new Error(`${f}: ${r.status}`);
+    return r.headers.get('etag') || r.headers.get('last-modified') || '';
+  }));
+  return parts.join('|');
+}
+async function checkForUpdate() {
+  verChecked = Date.now();
+  try {
+    const s = await siteStamp();
+    if (!s.replace(/\|/g, '')) return; // no version info from the server: nothing to compare
+    if (verStamp === null) { verStamp = s; return; }
+    if (s !== verStamp) { updateReady = true; verBarHidden = false; handleUpdate(); }
+  } catch (e) { /* offline or a hiccup: try again next time */ }
+}
+function showVersionBar() {
+  if (document.getElementById('verbar') || verBarHidden) return;
+  const bar = document.createElement('div');
+  bar.id = 'verbar';
+  bar.className = 'verbar';
+  bar.setAttribute('role', 'status');
+  bar.innerHTML = `<span>A new version of the maintenance site is ready.</span>
+    <button type="button" class="btn sm primary" data-vreload>Reload now</button>
+    <button type="button" class="btn sm" data-vlater>Later</button>`;
+  bar.querySelector('[data-vreload]').addEventListener('click', () => location.reload());
+  bar.querySelector('[data-vlater]').addEventListener('click', () => { verBarHidden = true; bar.remove(); });
+  document.body.appendChild(bar);
+}
+function handleUpdate() {
+  if (!updateReady) return;
+  if (!session) { if (Date.now() - lastActivity > 60000) location.reload(); return; }
+  if (isTabletLogin()) return; // idleSignOut() reloads
+  showVersionBar();
+}
+setInterval(() => {
+  if (!updateReady && Date.now() - verChecked >= VCHECK_MS) checkForUpdate();
+  handleUpdate();
+}, 30000);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && !updateReady && Date.now() - verChecked >= VCHECK_MS) checkForUpdate();
+});
+checkForUpdate(); // first look: remember what this page loaded
 const tabletDept = () => localStorage.getItem(DKEY) || '';
 
 // ------------------------------------------------------------------ data
