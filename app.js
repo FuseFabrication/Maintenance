@@ -3084,6 +3084,7 @@ route('/map', async () => {
     const t = formData(e.target).t.toUpperCase().replace(/\s+/g, '');
     const a = core.assetById[t] || core.assetById['FUSE-' + t] || core.assets.find((x) => (x.cpa_id || '').toUpperCase() === t);
     if (!a) { toast(`No machine with tag ${t}`, true); return; }
+    if (a.status === 'retired') { toast(`${a.id} is marked Inactive, so it isn't shown on the map`, true); return; }
     if (a.map_x == null) { toast(`${a.id} isn't on the map yet`, true); return; }
     selected = a.id; showCard(); centerOn(a, 70);
   });
@@ -3318,9 +3319,10 @@ route('/m/([^/?]+)', async (id) => {
   const body = `
   <div class="stack" style="gap:6px"><div class="row"><h1>${esc(a.id)} · ${esc(a.name)}${clipIcon(a)}</h1>${statusChip(a.status)}</div>
     <span class="muted">${esc([a.department, ...(a.shared.length ? ['shared with ' + a.shared.join(', ')] : [])].filter(Boolean).join(' · '))}</span></div>
+  ${a.status === 'retired' ? '<div class="note-grey"><b>This machine is marked Inactive, so no checks are due.</b> If it is back in use, see a supervisor to have an admin set it back to Active.</div>' : ''}
   ${a.status === 'down' ? '<div class="err"><b>This machine is marked Down, so no checks are due.</b> Days it is down never count as missed. Checks can still be logged if needed. When it is fixed, set it back to Running and the normal schedule picks up.</div>' : ''}
   <section class="stack"><h2>Checklists</h2>
-  ${a.checks.length ? a.checks.map((c) => `<div class="qitem"><div class="row" style="justify-content:space-between">
+  ${a.status === 'retired' && !a.checks.length ? '<div class="card muted">No checks are due while the machine is Inactive. You can still report a problem or log work.</div>' : a.checks.length ? a.checks.map((c) => `<div class="qitem"><div class="row" style="justify-content:space-between">
       <div class="stack" style="gap:4px"><div class="row" style="gap:10px"><b style="font-size:17px">${FREQ[c.frequency]}</b>${checkStateChip(c)}${c.approved_by ? '' : chip('Draft – not approved', 'c-grey')}</div>
         <span class="small muted">${esc(c.title)} · Rev ${c.revision}${c.state === 'done' ? ` · done by ${esc(c.done_by)} at ${fmtClock(c.done_at)}` : c.state === 'skipped' ? ` · skipped by ${esc(c.skipped_by)}` : c.last_done_at ? ` · last done ${fmtTime(c.last_done_at)}` : ''}</span></div>
       <div class="row" style="gap:8px">
