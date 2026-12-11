@@ -1,9 +1,9 @@
--- 11:30 exception report email.
+-- Daily exception report email (send time set on Admin › Email).
 -- Run once in Supabase (SQL Editor > New query > paste > Run). Safe to run again.
 -- Builds on the email tables and the notify function that are already in place.
 -- It does NOT turn email on: that's the switch on Admin > Email.
 
--- Send time: 11:30 local (America/New_York).
+-- Send time: set on Admin › Email (America/New_York); first set up for 11:30.
 alter table public.email_settings add column if not exists digest_minute int not null default 30;
 alter table public.email_settings drop constraint if exists email_settings_digest_minute_chk;
 alter table public.email_settings add constraint email_settings_digest_minute_chk check (digest_minute between 0 and 59);
@@ -59,7 +59,7 @@ $$;
 revoke all on function public.exception_report_for(uuid, timestamptz) from public, anon, authenticated;
 
 -- Check every 15 minutes on weekdays. The notify function only sends once a day,
--- at or after 11:30 local time, so daylight saving time doesn't move it.
+-- at or after the report time set on Admin › Email, so daylight saving time doesn't move it.
 select cron.unschedule('email-digest') where exists (select 1 from cron.job where jobname = 'email-digest');
 select cron.schedule('email-digest', '*/15 * * * 1-5', $c$select public.notify_call('digest')$c$);
 

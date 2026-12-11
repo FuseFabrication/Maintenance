@@ -1,7 +1,7 @@
 // Fuse Asset Maintenance – email notifications.
 // Actions:
 //   alerts  – send queued instant alerts (machine down, lockout/tagout, failed safety item). Run by the scheduler every minute.
-//   digest  – the 11:30 exception report. Run by the scheduler every 15 minutes on weekdays; sends once a day,
+//   digest  – the daily exception report, at the time set on Admin › Email. Run by the scheduler every 15 minutes on weekdays; sends once a day,
 //             at or after the configured local time, and never on shop holidays.
 //   test    – admin: send one plain test email.
 //   preview – admin: build one person's report right now and send it only to the admin (or the test address).
@@ -152,7 +152,7 @@ async function runAlerts(s: Settings) {
   return { alerts: (rows || []).length, emails: sent };
 }
 
-// ------------------------------------------------------------------ 11:30 exception report
+// ------------------------------------------------------------------ daily exception report (time set on Admin › Email)
 type Recipient = { user_id: string; email: string; name: string; role: string; departments: string[] | null; maintenance_all: boolean; all_departments: boolean };
 type Report = {
   not_done: { asset_id: string; asset_name: string; department: string; title: string; last_done_at: string | null }[];
@@ -204,7 +204,7 @@ function buildReport(s: Settings, r: Recipient, d: Report, today: string) {
 <table width="100%" cellpadding="0" cellspacing="0" style="background:#F5F5F4"><tr><td align="center" style="padding:20px 10px">
 <table width="640" cellpadding="0" cellspacing="0" style="max-width:640px;width:100%;background:#ffffff;border:1px solid #E7E5E4;border-radius:10px;font-family:Arial,Helvetica,sans-serif;color:#1C1917">
 <tr><td style="background:${ORANGE};color:#ffffff;padding:14px 20px;border-radius:10px 10px 0 0">
-  <table width="100%" cellpadding="0" cellspacing="0"><tr><td style="color:#fff;font-size:16px;font-weight:bold">Fuse Asset Maintenance</td><td align="right" style="color:#fff;font-size:13px">Exception report · ${s.digest_hour > 12 ? s.digest_hour - 12 : s.digest_hour}:${String(s.digest_minute).padStart(2, "0")} ${s.digest_hour >= 12 ? "pm" : "am"}</td></tr></table>
+  <table width="100%" cellpadding="0" cellspacing="0"><tr><td style="color:#fff;font-size:16px;font-weight:bold">Fuse Asset Maintenance</td><td align="right" style="color:#fff;font-size:13px">Exception report · ${esc(shortDay(today).replace(",", ""))}</td></tr></table>
 </td></tr>
 <tr><td style="padding:18px 20px">
   <!--BANNER-->
@@ -258,32 +258,57 @@ async function runDigest(s: Settings) {
   if (now.hour * 60 + now.minute < s.digest_hour * 60 + s.digest_minute) return { skipped: `not ${s.digest_hour}:${String(s.digest_minute).padStart(2, "0")} yet` };
   const { count: hol } = await db.from("holidays").select("day", { count: "exact", head: true }).eq("day", now.date);
   if (hol) return { skipped: "shop holiday" };
-  const { count } = await db.from("email_log").select("id", { count: "exact", head: true }).eq("kind", "digest").eq("ref", now.date).in("status", ["sent", "nothing_to_send", "failed"]);
-  if (count) return { skipped: "already ran today" };
+  const label = `Exception report – ${shortDay(now.date).replace(",", "")}`;
+  // Today's report is finished once a run is marked done (or a nothing-to-send row exists).
+  const { count: doneRuns } = await db.from("email_log").select("id", { count: "exact", head: true }).eq("kind", "digest_run").eq("ref", now.date).eq("status", "done");
+  const { count: quietDay } = await db.from("email_log").select("id", { count: "exact", head: true }).eq("kind", "digest").eq("ref", now.date).eq("status", "nothing_to_send");
+  if (doneRuns || quietDay) return { skipped: "already ran today" };
+  // A run that hit errors is marked "partial" and tried again on the next scheduler call, at most 3 tries a day
+  // (a run that crashed and was left "running" counts as a try too).
+  const { count: tries } = await db.from("email_log").select("id", { count: "exact", head: true }).eq("kind", "digest_run").eq("ref", now.date).in("status", ["partial", "failed", "running"]);
+  if ((tries || 0) >= 3) return { skipped: "stopped after 3 tries today" };
   // Claim today's run first so two overlapping scheduler calls can't both send.
-  const { data: claim, error: ce } = await db.from("email_log").insert({ kind: "digest_run", to_address: "", subject: "11:30 exception report", test: s.test_mode, status: "running", ref: now.date }).select("id").single();
+  const { data: claim, error: ce } = await db.from("email_log").insert({ kind: "digest_run", to_address: "", subject: label, test: s.test_mode, status: "running", ref: now.date }).select("id").single();
   if (ce) throw ce;
+  const finish = (status: string, error: string | null = null) => db.from("email_log").update({ status, error }).eq("id", claim.id);
   // A claim older than 10 minutes that never finished is ignored, so a crashed run gets retried.
   const { data: others } = await db.from("email_log").select("id,created_at").eq("kind", "digest_run").eq("ref", now.date)
-    .in("status", ["running", "done"]).gte("created_at", new Date(Date.now() - 6e5).toISOString()).order("created_at").limit(1);
-  if (others && others[0] && others[0].id !== claim.id) return { skipped: "another run is already sending" };
+    .eq("status", "running").gte("created_at", new Date(Date.now() - 6e5).toISOString()).order("created_at").limit(1);
+  if (others && others[0] && others[0].id !== claim.id) { await finish("skipped", "another run was already sending"); return { skipped: "another run is already sending" }; }
 
-  const since = await reportSince(now.date);
-  const { data: rec, error } = await db.rpc("email_recipients", { p_kind: "digest" });
-  if (error) throw error;
-  let sent = 0, quiet = 0;
-  for (const r of (rec || []) as Recipient[]) {
-    const { data: d, error: e2 } = await db.rpc("exception_report_for", { p_user: r.user_id, p_since: since });
-    if (e2) throw e2;
-    const m = buildReport(s, r, d as Report, now.date);
-    if (!m) { quiet++; continue; }
-    await send(s, "digest", r.email, m.subject, m.html, m.text, now.date, true);
-    sent++;
+  try {
+    const since = await reportSince(now.date);
+    const { data: rec, error } = await db.rpc("email_recipients", { p_kind: "digest" });
+    if (error) throw error;
+    // People who already got today's report (from an earlier, interrupted try) are not sent it again.
+    const { data: already } = await db.from("email_log").select("intended_for").eq("kind", "digest").eq("ref", now.date).eq("status", "sent");
+    const gotIt = new Set((already || []).map((x) => String(x.intended_for || "").toLowerCase()));
+    let sent = 0, quiet = 0, alreadySent = 0;
+    const errors: string[] = [];
+    for (const r of (rec || []) as Recipient[]) {
+      if (gotIt.has(String(r.email || "").toLowerCase())) { alreadySent++; continue; }
+      // One person's problem doesn't stop everyone else's report.
+      try {
+        const { data: d, error: e2 } = await db.rpc("exception_report_for", { p_user: r.user_id, p_since: since });
+        if (e2) throw e2;
+        const m = buildReport(s, r, d as Report, now.date);
+        if (!m) { quiet++; continue; }
+        const res = await send(s, "digest", r.email, m.subject, m.html, m.text, now.date, true);
+        if (res.status === "sent") sent++; else errors.push(`${r.name}: ${res.status}`);
+      } catch (e) {
+        const msg = (e as { message?: string }).message || String(e);
+        errors.push(`${r.name}: ${msg}`);
+        await db.from("email_log").insert({ kind: "digest", to_address: "", intended_for: r.email, subject: `${label} (${r.name})`, test: s.test_mode, status: "failed", error: msg, ref: now.date });
+      }
+    }
+    // Record that today's report ran, even if nobody needed an email, so the scheduler doesn't run it again.
+    if (!sent && !alreadySent && !errors.length) await db.from("email_log").insert({ kind: "digest", to_address: "", subject: label, test: s.test_mode, status: "nothing_to_send", ref: now.date });
+    await finish(errors.length ? "partial" : "done", errors.length ? errors.join("; ").slice(0, 1000) : null);
+    return { reports: sent, quiet, already_sent: alreadySent, errors: errors.length, recipients: (rec || []).length };
+  } catch (e) {
+    await finish("failed", ((e as { message?: string }).message || String(e)).slice(0, 1000));
+    throw e;
   }
-  // Record that today's report ran, even if nobody needed an email, so the scheduler doesn't run it again.
-  if (!sent) await db.from("email_log").insert({ kind: "digest", to_address: "", subject: "11:30 exception report", test: s.test_mode, status: "nothing_to_send", ref: now.date });
-  await db.from("email_log").update({ status: "done" }).eq("id", claim.id);
-  return { reports: sent, quiet, recipients: (rec || []).length };
 }
 
 // Admin preview: one person's report as of right now, sent only to the admin (or the test address).
